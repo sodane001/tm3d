@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TM3D Viewer — 地図3Dビューア</title>
+<style>
+  :root { --panel: rgba(20, 24, 30, 0.82); --line: rgba(255,255,255,0.12); --text: #e8ecf1; --muted: #9aa5b1; --accent: #ff9a3c; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0e1116; color: var(--text);
+    font: 13px/1.5 "Segoe UI", "Hiragino Sans", "Yu Gothic UI", Meiryo, sans-serif; }
+  #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+  #gl.dragging { cursor: grabbing; }
+  .panel { position: fixed; background: var(--panel); backdrop-filter: blur(8px); border: 1px solid var(--line);
+    border-radius: 10px; padding: 12px 14px; }
+  #toolbar { top: 12px; left: 12px; width: 268px; max-height: calc(100% - 60px); overflow: auto; }
+  #toolbar h1 { font-size: 15px; margin: 0 0 2px; letter-spacing: .02em; }
+  #toolbar .sub { color: var(--muted); font-size: 12px; margin-bottom: 10px; word-break: break-all; }
+  .row { display: flex; gap: 6px; margin: 6px 0; flex-wrap: wrap; align-items: center; }
+  button, select { background: #2a313b; color: var(--text); border: 1px solid #3a4350; border-radius: 6px;
+    padding: 5px 10px; font: inherit; cursor: pointer; }
+  button:hover, select:hover { background: #343c48; }
+  button.on { background: var(--accent); border-color: var(--accent); color: #1b1206; font-weight: 600; }
+  select { width: 100%; }
+  .sec { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 8px; }
+  .sec > b { display: block; font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 4px; }
+  label.chk { display: flex; align-items: center; gap: 6px; cursor: pointer; padding: 1px 0; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  #info { top: 12px; right: 12px; width: 280px; display: none; }
+  #info h2 { margin: 0 0 6px; font-size: 15px; }
+  #info table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  #info td { padding: 2px 0; vertical-align: top; }
+  #info td:first-child { color: var(--muted); width: 80px; }
+  #info a { color: #8ec5ff; }
+  #info .close { position: absolute; top: 6px; right: 8px; background: none; border: none; font-size: 16px; padding: 2px 6px; }
+  #status { bottom: 12px; left: 12px; right: 12px; padding: 6px 12px; font-size: 12px; color: var(--muted);
+    display: flex; gap: 16px; justify-content: space-between; }
+  #status .attr { text-align: right; }
+  #compass { position: fixed; right: 18px; bottom: 56px; width: 54px; height: 54px; border-radius: 50%;
+    background: var(--panel); border: 1px solid var(--line); display: grid; place-items: center; }
+  #compass div { width: 0; height: 0; border-left: 7px solid transparent; border-right: 7px solid transparent;
+    border-bottom: 20px solid #ff5b4a; position: relative; top: -8px; }
+  #compass span { position: absolute; top: 2px; font-size: 10px; font-weight: 700; }
+  #needle { position: absolute; inset: 0; display: grid; place-items: center; }
+  #labels { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
+  .lbl { position: absolute; transform: translate(-50%, -100%); white-space: nowrap; font-size: 12px;
+    padding: 2px 7px; border-radius: 10px; background: rgba(15,18,24,.72); color: #fff;
+    border: 1px solid rgba(255,255,255,.18); }
+  .lbl.station { background: rgba(30, 110, 60, .85); }
+  .lbl.memorial, .lbl.attraction, .lbl.artwork, .lbl.monument { background: rgba(170, 85, 20, .88); }
+  .lbl::after { content: ""; position: absolute; left: 50%; bottom: -5px; width: 1px; height: 5px; background: rgba(255,255,255,.6); }
+  #drop { position: fixed; inset: 0; display: none; place-items: center; background: rgba(255,154,60,.15);
+    border: 3px dashed var(--accent); font-size: 22px; font-weight: 600; z-index: 10; }
+  #drop.show { display: grid; }
+  #welcome { position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none; }
+  #welcome .card { pointer-events: auto; text-align: center; max-width: 460px; }
+  #welcome h2 { margin: 0 0 8px; }
+  #welcome p { color: var(--muted); }
+  #help { color: var(--muted); font-size: 11.5px; }
+  kbd { background: #333b46; border-radius: 3px; padding: 0 4px; font: 11px monospace; color: var(--text); }
+  .pinlbl { position: absolute; transform: translate(-50%, -100%); white-space: nowrap; font-size: 12.5px; font-weight: 600;
+    padding: 3px 9px 3px 7px; border-radius: 6px; background: rgba(255,255,255,.95); color: #1b1f24; pointer-events: auto;
+    cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.35); border-left: 5px solid var(--pc, #e63c32); max-width: 260px; }
+  .pinlbl small { display: block; font-weight: 400; color: #555; white-space: normal; font-size: 11px; line-height: 1.35; }
+  .pinlbl:hover { outline: 2px solid var(--accent); }
+  #pinList { max-height: 180px; overflow: auto; margin-top: 4px; }
+  .pinrow { display: flex; align-items: center; gap: 6px; padding: 3px 2px; border-bottom: 1px solid var(--line); }
+  .pinrow .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .pinrow .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+  .pinrow button { padding: 1px 6px; font-size: 12px; }
+  #pinDialog { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 320px; display: none; z-index: 20; }
+  #pinDialog.show { display: block; }
+  #pinDialog h3 { margin: 0 0 8px; font-size: 15px; }
+  #pinDialog input[type=text], #pinDialog textarea { width: 100%; background: #1b2028; color: var(--text); border: 1px solid #3a4350;
+    border-radius: 6px; padding: 6px 8px; font: inherit; }
+  #pinDialog textarea { height: 70px; resize: vertical; }
+  #pinDialog .colors { display: flex; gap: 6px; margin: 8px 0; }
+  #pinDialog .colors span { width: 24px; height: 24px; border-radius: 50%; cursor: pointer; border: 2px solid transparent; }
+  #pinDialog .colors span.sel { border-color: #fff; box-shadow: 0 0 0 2px var(--accent); }
+  #pinDialog .coord { color: var(--muted); font-size: 11.5px; margin-top: 4px; }
+  #gl.placing { cursor: crosshair; }
+  #pinHint { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); display: none; z-index: 5; }
+  #pinHint.show { display: block; }
+  #loading { position: fixed; inset: 0; display: none; place-items: center; background: rgba(0,0,0,.4); font-size: 16px; }
+  #loading.show { display: grid; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="labels"></div>
+
+<div id="toolbar" class="panel">
+  <h1>TM3D Viewer</h1>
+  <div class="sub" id="mapname">ファイル未読み込み</div>
+  <div class="row">
+    <button id="btnOpen">📂 .tm3d を開く</button>
+    <input type="file" id="file" accept=".tm3d" hidden>
+  </div>
+  <div id="controls" style="display:none">
+    <div class="sec"><b>視点</b>
+      <div class="row">
+        <button id="modeOrbit" class="on">俯瞰</button>
+        <button id="modeWalk">歩行（地上目線）</button>
+        <button id="btnHome">全体</button>
+      </div>
+      <select id="poiSelect"><option value="">— 地点へ移動 —</option></select>
+    </div>
+    <div class="sec"><b>レイヤー</b><div id="layers"></div></div>
+    <div class="sec"><b>ピン（場所に名前を書く）</b>
+      <div class="row">
+        <button id="btnPin">📍 ピンを置く</button>
+        <button id="btnSavePins" title="ピンを含めた .tm3d ファイルとして保存">💾 ファイルに保存</button>
+      </div>
+      <label class="chk"><input type="checkbox" id="pinsVisible" checked> ピンを表示</label>
+      <div id="pinList"></div>
+    </div>
+    <div class="sec"><b>太陽の位置 <span id="timeLbl"></span></b>
+      <input type="range" id="time" min="6" max="18" step="0.25" value="14">
+      <label class="chk"><input type="checkbox" id="night"> 🌙 夜モード（街灯・窓・看板の明かり）</label>
+      <label class="chk"><input type="checkbox" id="shadows" checked> 影を表示</label>
+      <label class="chk"><input type="checkbox" id="windows" checked> 窓を描画</label>
+    </div>
+    <div class="sec" id="help">
+      <b>操作</b>
+      俯瞰: 左ドラッグ=回転 / 右ドラッグ・Shift+ドラッグ=移動 / ホイール=ズーム<br>
+      歩行: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>・矢印=移動 / ドラッグ=見回す / <kbd>Shift</kbd>=走る<br>
+      クリック=建物情報 / <kbd>V</kbd>=視点切替 / <kbd>B</kbd>=建物名の表示切替 / <kbd>N</kbd>=夜モード
+    </div>
+  </div>
+</div>
+
+<div id="info" class="panel"><button class="close" id="infoClose">×</button><div id="infoBody"></div></div>
+
+<div id="compass" title="北"><div id="needle"><div></div></div><span>N</span></div>
+
+<div id="status" class="panel" style="display:none">
+  <span id="coords"></span><span class="attr" id="attr"></span>
+</div>
+
+<div id="welcome"><div class="card panel">
+  <h2>TM3D Viewer</h2>
+  <p>独自3D地図形式 <b>.tm3d</b> を表示するビューアです。<br>
+     ファイルをこの画面にドラッグ＆ドロップするか、左上の「開く」を押してください。</p>
+  <p style="font-size:12px">例: <code>maps/shibuya_scramble.tm3d</code></p>
+</div></div>
+<div id="pinHint" class="panel">📍 ピンを置く場所をクリック（Esc で中止）</div>
+<div id="pinDialog" class="panel">
+  <h3 id="pinDlgTitle">ピンを追加</h3>
+  <input type="text" id="pinName" placeholder="場所の名前（例: 待ち合わせ場所）" maxlength="60">
+  <div style="height:6px"></div>
+  <textarea id="pinNote" placeholder="メモ（任意）" maxlength="500"></textarea>
+  <div class="colors" id="pinColors"></div>
+  <div class="coord" id="pinCoord"></div>
+  <div class="row" style="justify-content:flex-end;margin-top:10px">
+    <button id="pinDelete" style="margin-right:auto">🗑 削除</button>
+    <button id="pinCancel">キャンセル</button>
+    <button id="pinOk" class="on">保存</button>
+  </div>
+</div>
+<div id="drop">.tm3d ファイルをドロップ</div>
+<div id="loading"><div class="panel" id="loadingMsg">読み込み中…</div></div>
+
+<script src="tm3d-viewer.js"></script>
+</body>
+</html>

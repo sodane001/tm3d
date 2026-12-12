@@ -1,0 +1,65 @@
+{
+  "name": "札幌都心（北大〜札幌駅〜大通公園〜すすきの〜中島公園）",
+  "description": "北海道札幌市の都心部（約3.8km × 5.0km）。北海道大学・札幌駅から大通公園・さっぽろテレビ塔、すすきの、中島公園、西は近代美術館・知事公館、東は豊平川の対岸まで。建物は国交省PLATEAU（中央区・北区・東区・白石区・豊平区）。都心は測量されたLOD2の形に、外壁写真から推定した窓と立体の外装を付け、札幌駅・時計台・赤れんが庁舎・テレビ塔は個別に作り込み、そのほかの箱形の建物には屋根・パラペット・塔屋・屋上設備・ベランダを付けて作り直し。地面は航空写真ではなくモデル（アスファルト・歩道の舗装・芝・土・砂利・水面を材質ごとに描画）。車道・歩道・縁石・車線・信号機・駐車ます・路面電車の軌道・公園の園路・ベンチ・池を再現、木は航空写真の樹冠から読み取り、夜は建物の用途ごとに異なる窓明かり・街灯・テレビ塔のライトアップを再現。地形は国土地理院の標高。地図の外側（約 8.6km 四方まで）も、PLATEAU LOD1 の建物 約 11 万棟を壁と屋根の軽い立体で再現。",
+  "output": "maps/sapporo_station.tm3d",
+  "origin": [
+    43.068,
+    141.3508
+  ],
+  "osm_bbox": [
+    141.3255,
+    43.0385,
+    141.3725,
+    43.0835
+  ],
+  "aerial_inner_zoom": 18,
+  "aerial_outer_zoom": 17,
+  "aerial_outer_radius_m": 4300,
+  "aerial_upscale": 1,
+  "terrain_spacing_m": 4.0,
+  "camera": {
+    "target": [
+      100,
+      -800,
+      0
+    ],
+    "distance": 2800,
+    "yaw": 15,
+    "pitch": 38
+  },
+  "plateau_bldg_tileset": [
+    "https://assets.cms.plateau.reearth.io/assets/16/06e56d-a2d4-4fe4-ac91-b2762b96e033/01100_sapporo-shi_city_2020_citygml_7_op_bldg_3dtiles_01101_chuo-ku_lod2/tileset.json",
+    "https://assets.cms.plateau.reearth.io/assets/0d/7900b4-4d6c-4720-8edd-2f129b431235/01100_sapporo-shi_city_2020_citygml_7_op_bldg_3dtiles_01102_kita-ku_lod2/tileset.json",
+    "https://assets.cms.plateau.reearth.io/assets/18/cbc248-5c55-4a9e-a20d-78055b72b6d9/01100_sapporo-shi_city_2020_citygml_7_op_bldg_3dtiles_01103_higashi-ku_lod2/tileset.json",
+    "https://assets.cms.plateau.reearth.io/assets/a2/2d4d91-f50a-4fd8-a055-771bf1495095/01100_sapporo-shi_city_2020_citygml_7_op_bldg_3dtiles_01104_shiroishi-ku_lod1/tileset.json",
+    "https://assets.cms.plateau.reearth.io/assets/02/d7a24f-76db-4295-844e-c667831fea43/01100_sapporo-shi_city_2020_citygml_7_op_bldg_3dtiles_01105_toyohira-ku_lod1/tileset.json"
+  ],
+  "light_up": [
+    {
+      "osm_name": "さっぽろテレビ塔",
+      "color": [
+        255,
+        140,
+        50
+      ],
+      "clock": true,
+      "model": "tv_tower"
+    }
+  ],
+  "plateau_tran_mvt": "https://assets.cms.plateau.reearth.io/assets/e9/488229-19e2-4644-9b0f-73123fea3277/01100_sapporo-shi_city_2020_citygml_7_op_tran_mvt_lod1/{z}/{x}/{y}.mvt",
+  "plateau_luse_mvt": "https://assets.cms.plateau.reearth.io/assets/b2/18116e-446c-4a26-92b0-91f744b9f90f/01100_sapporo-shi_city_2020_citygml_7_op_luse_mvt/{z}/{x}/{y}.mvt",
+  "facade_model": true,
+  "sapporo_detail": true,
+  "landmarks": [
+    "sapporo_station",
+    "sapporo_heritage"
+  ],
+  "outer_bldg_tileset": [
+    "https://assets.cms.plateau.reearth.io/assets/a6/031403-b4dc-4d5d-8c2f-50361fedc764/01100_sapporo-shi_city_2020_citygml_7_op_bldg_3dtiles_01101_chuo-ku_lod1/tileset.json",
+    "https://assets.cms.plateau.reearth.io/assets/b6/2fe16c-44c8-4a42-8138-82c971cd0e2c/01100_sapporo-shi_city_2020_citygml_7_op_bldg_3dtiles_01102_kita-ku_lod1/tileset.json",
+    "https://assets.cms.plateau.reearth.io/assets/98/2f5131-ad3c-4551-943a-3607ed6afa3c/01100_sapporo-shi_city_2020_citygml_7_op_bldg_3dtiles_01103_higashi-ku_lod1/tileset.json",
+    "https://assets.cms.plateau.reearth.io/assets/a2/2d4d91-f50a-4fd8-a055-771bf1495095/01100_sapporo-shi_city_2020_citygml_7_op_bldg_3dtiles_01104_shiroishi-ku_lod1/tileset.json",
+    "https://assets.cms.plateau.reearth.io/assets/02/d7a24f-76db-4295-844e-c667831fea43/01100_sapporo-shi_city_2020_citygml_7_op_bldg_3dtiles_01105_toyohira-ku_lod1/tileset.json",
+    "https://assets.cms.plateau.reearth.io/assets/e1/e6b234-82bd-4311-b72b-5920b6dfc569/01100_sapporo-shi_city_2020_citygml_7_op_bldg_3dtiles_01107_nishi-ku_lod1/tileset.json"
+  ]
+}
