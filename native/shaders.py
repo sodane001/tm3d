@@ -1,5 +1,14 @@
 """TM3D ネイティブビューアのシェーダ（GLSL 3.30 core）"""
 
+import sapporo_shaders
+import night_lights
+import precipitation
+import shadow_detail
+import sky_shaders
+import vehicles
+import water_shaders
+import wavefield
+
 mainVS = """#version 330 core
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNor;
@@ -10,6 +19,7 @@ layout(location=5) in vec4 aMat;     // v1.2 SURF: 粗さ, f0, 金属, 雨水の
 layout(location=6) in vec4 aSky;     // v1.2 SURF: まわりの面からの照り返しの色, 空の見える割合
 uniform vec2 uHasSurf;               // SURF の材質・光があるか
 uniform mat4 uVP, uLightVP, uModel;
+uniform float uNormalBias;
 uniform vec4 uHas;       // 頂点属性の有無（法線, 色, UV, 建物 ID）。無いときは既定値を使う
 uniform vec4 uColDef;    // 色が無いときの既定色
 uniform vec4 uBank;      // 除雪の雪山: x = 1 で雪山のメッシュ, y = 高さの倍率, z = 表示する範囲（m）
@@ -19,8 +29,11 @@ uniform float uTime;
 uniform float uSway;     // 木の揺れの強さ（0 = 止める, 1 = そよ風）
 out vec3 vPos, vNor; out vec4 vCol, vLight; out vec2 vUv; out float vFeat;
 out vec4 vMat, vSky;
+""" + vehicles.VERTEX + wavefield.VERTEX + """
 void main() {
+  if (uWavePatch) { placeWave(); return; }
   vec3 p = (uModel * vec4(aPos, 1.0)).xyz;
+  if (uCarMode < 0 && nearby(aUv)) { gl_Position = vec4(2.,2.,2.,1.); return; }
   if (uBank.x > 0.5) p.y += aUv.x * uBank.y * (1.0 - smoothstep(uBank.z * 0.7, uBank.z, distance(p.xz, uBankC.xz)));   // UV.x = 山の高さ（m）
   if (uLayer == 5 && uHas.y > 0.5 && uSway > 0.0 && aCol.a < 0.999) {
     // 木: 風で揺れる。頂点色の α が揺れやすさ（根元は動かず、梢と枝先ほど大きく揺れる）
@@ -38,7 +51,16 @@ void main() {
   vFeat = uHas.w > 0.5 ? aFeat : 0.0;
   vMat = uHasSurf.x > 0.5 ? aMat : vec4(0.7, 0.04, 0.0, 0.0);
   vSky = uHasSurf.y > 0.5 ? aSky : vec4(0.0, 0.0, 0.0, 1.0);
-  vLight = uLightVP * vec4(p + nor * 0.35, 1.0);
+  if (uCarMode > 0) {
+    p = vehiclePosition(aPos);
+    nor = vehicleNormal(aNor);
+    vPos = p;
+    vNor = nor;
+    vCol.rgb *= mix(vec3(1.),aCarTint.rgb,aUv.x);
+    vSky.rgb *= aUv.y;
+    vSky.a = clamp(aSky.a*(.93+.34*nor.y)*aUv.y,.0,1.);
+  }
+  vLight = uLightVP * vec4(p + nor * uNormalBias, 1.0);
   gl_Position = uVP * vec4(p, 1.0);
 }"""
 
@@ -51,14 +73,18 @@ uniform int uLayer;           // レイヤー番号（1 建物, 4 水, 5 木, 9 
 uniform sampler2D uTex;
 uniform sampler2DShadow uShadow;
 uniform bool uShadowOn, uWindows;
+uniform bool uSapporo;
+uniform float uTreeRange;
 uniform int uPcf;             // 影の縁をぼかす範囲（0 = 1 点, 1 = 3×3, 2 = 5×5）… グラフィックの設定で変わる
 uniform float uDetail;        // 地面の細部を描く距離の倍率（1 = 標準）
 uniform vec3 uSunDir, uSunCol, uAmb, uHorizon, uCam;
 uniform float uSel, uFog, uShadowBias;
 uniform vec3 uDrawC, uZenith;  // 描画距離: 範囲の中心（歩行 = 自分, 俯瞰 = 見ている場所）と、空の色（上のほう）
 uniform float uDraw, uDrawW;   // 描画距離: 半径（0 = 無制限）と、端を空へなじませる幅
+uniform int uTownFade;
 uniform float uOvercast;       // 天気: 0 = 晴れ, 1 = 雨や雪の曇り空（影が薄れ、空の映り込みが灰色になる）
 uniform float uWet;            // 天気: 雨で濡れた度合い（0〜1）
+uniform float uRain, uFall;    // 実際の降水。晴れ間の路面の濡れが残る間も、雨粒は止める
 uniform float uSnow;           // 天気: 雪の積もり具合（0〜1）
 uniform float uGrade;          // 天気: 全体の明るさ（曇りは少し暗い）
 uniform float uSSR;            // 1 = 濡れた地面の映り込みは仕上げで足す（α に映り込みの強さを書いて渡す）
@@ -76,7 +102,7 @@ uniform sampler2D uFlowMap;   // 川の流れ（RG: 向き 東・北, B: 岸か�
 uniform float uHasFlow;       // 1 = 流れの画像がある
 uniform vec4 uNoWin;          // 窓明かりを付けない建物 ID（最大 4）
 uniform sampler2D uLightMap;  // 夜の光（RGB）と地面の高さ（A）
-uniform sampler2D uFeatTex;   // 建物ごとの情報（R: 夜の分類, G: 高さ m, B: 足元の高さ, A: 1 = あり）
+uniform int uFeatureRow;      // 窓割りの末尾から建物の分類、高さ、足元の高さ、材質区分の順
 uniform sampler2D uFacTex;    // 窓割りの表（1 件 = 3 画素: 窓の範囲 / ガラスの色と縦の桟 / マスの大きさ・指定・枠の明るさ）
 uniform float uFacade;        // 1 = このメッシュの UV は窓割りのマスの番号（柱間, 階）
 uniform float uTime;
@@ -84,6 +110,7 @@ uniform vec4 uLightB;         // ライトマップの範囲（ENU: x0, y0, x1, 
 uniform vec2 uGround;         // 地面の高さの復元（offset, scale）
 layout(location=0) out vec4 outColor;
 layout(location=1) out vec4 outNrm;     // 面の向き（映り込みの仕上げで使う）
+""" + precipitation.SHELTER + """
 
 float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
 float hash3(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
@@ -631,6 +658,9 @@ vec3 signLights(Win w, float h, int cls, float bh, float fh) {
 //@WET
 //@SKY
 //@LIGHT
+""" + sky_shaders.LOOKUP + shadow_detail.NEAR + water_shaders.SURFACE + night_lights.LIGHTING + """
+//@CITY_MATERIALS
+""" + water_shaders.RETURN_LIGHT + """
 vec3 skyC(vec3 c) { return mix(c, uZenith * 1.12, uOvercast); }      // 空の映り込みの色（曇りの日は灰色）
 float shadowAt() {
   if (!uShadowOn) return 1.0;
@@ -647,35 +677,58 @@ float shadowAt() {
 
 void main() {
   float dd = uDraw > 0.0 ? length(vPos - uDrawC) : 0.0;
+  if (uPlaneClip.y > .5 && dot(uPlaneClip,vec4(vPos,1.)) < .018) discard;
   if (dd > uDraw) discard;                       // 描画距離の外は描かない
   vec3 n = normalize(vNor);
   vec3 toCam = uCam - vPos;
   float dist = length(toCam);
+  if (uTreeRange > .0 && uLayer == 5 && vCol.g > vCol.r * 1.06 && dist < uTreeRange) {
+    float cover = smoothstep(.72*uTreeRange,.95*uTreeRange,dist);
+    if (cover < .001 || cover < fract(dot(floor(vPos*15.),vec3(.75487,.56984,.87654)))) discard;
+  }
   vec3 v = toCam / max(dist, 1e-4);
+  float exposed = 1.;
+  if (uSapporo && uRoof.w>.0 && uLayer!=5 && uLayer!=13) exposed=outsideRoof(vPos,n);
+  float wet = uWet*(.12+.88*exposed);
   float sunUp = clamp(uSunDir.y * 3.0, 0.0, 1.0);
-  float sh = mix(shadowAt(), 0.6, uOvercast * 0.9);     // 曇りの日は影がほとんど出ない
-  if (uShade >= 4 && uOvercast < 0.99 && uNight < 0.5) sh *= 1.0 - 0.5 * cloudShade(vPos) * (1.0 - uOvercast);   // 流れる雲の影
+  float sh = shadowAt();
+  if (uSapporo && uShadowOn) sh = visibility(vPos,n,sh,true);
+  sh = mix(sh, 0.6, uOvercast * 0.9);     // 曇りの日は影がほとんど出ない
+  if (uSapporo && uOvercast < .985) {
+    // 地表から太陽を見上げた線が雲層と交差する位置。窓や水面に映る雲と同じものを使う。
+    vec3 ray = uSunDir * max(700., 1610.-vPos.y) / max(.045, uSunDir.y);
+    float light = dome(normalize(ray - toCam)).a;
+    sh *= mix(mix(light,.48 + .52*light,smoothstep(.016,.146,uSunDir.y)), 1., uOvercast);
+    sunUp = smoothstep(.0, .097, uSunDir.y);
+  } else if (!uSapporo && uShade >= 4 && uOvercast < 0.99 && uNight < 0.5) sh *= 1.0 - 0.5 * cloudShade(vPos) * (1.0 - uOvercast);
   int gmat = -1;                                          // 地面の材質の番号（地面でなければ -1）
   float gnd = 0.0;                                        // 1 = 地面（上を向いた面）
   float reflM = 0.0;                                      // 鏡のような面（ガラス・車・水面）が映す強さ（シェーダー「リアル」以上）
+  float reflRough = .13;
   int rtype = 0;                                          // その面の種類: 1 = ガラス・車, 2 = 水面
   vec3 rnorm = n;                                         // 映り込みに使う面の向き（ガラスは板ごとにわずかに傾く）
   vec3 col;
   vec3 alb = vec3(0.0), emis = vec3(0.0);
   vec3 gbump = vec3(0.0);
+  float px = uSapporo ? max(length(dFdx(vPos)), length(dFdy(vPos))) : .0;
+  vec2 waterDx = dFdx(vPos.xz), waterDy = dFdy(vPos.xz);
+  float shoreM = -10.;
+  float paneMask = .0, sashMask = .0, coating = .0;
+  vec3 glassN = n;
   // 夜の光と地面の高さ
   vec2 luv = vec2((vPos.x - uLightB.x) / (uLightB.z - uLightB.x), (uLightB.w + vPos.z) / (uLightB.w - uLightB.y));
   vec4 lm = textureLod(uLightMap, luv, 0.0);
   float inb = step(0.0, luv.x) * step(luv.x, 1.0) * step(0.0, luv.y) * step(luv.y, 1.0);
   float gz = lm.a * 255.0 / uGround.y - uGround.x;
   float hag = vPos.y - gz;                                   // 地面からの高さ
-  int cls = 0; float bh = 0.0, hb = hag;
+  int cls = 0, finish = 0; float bh = 0.0, hb = hag;
   float fid = floor(vFeat + 0.5);
   float fh = fract(fid * 0.6180339);                         // 建物ごとの乱数
   if (fid > 0.5) {
     int id = int(fid);
-    vec4 fi = texelFetch(uFeatTex, ivec2(id % 1024, id / 1024), 0);
+    vec4 fi = texelFetch(uFacTex, ivec2(id % 1024, uFeatureRow+id / 1024), 0);
     if (fi.a > 0.5) { cls = int(fi.r + 0.5); bh = fi.g; hb = vPos.y - fi.b; }
+    if (uSapporo) finish = int(fi.a);
   }
   bool noWin = abs(vFeat - uNoWin.x) < 0.5 || abs(vFeat - uNoWin.y) < 0.5 || abs(vFeat - uNoWin.z) < 0.5 || abs(vFeat - uNoWin.w) < 0.5;
   bool solid = uLayer == 1 && vCol.a > 0.7 && vCol.a < 0.85;        // 窓を描かない部分（パラペット・塔屋・ベランダ・屋根）
@@ -704,9 +757,16 @@ void main() {
       vec2 muv = vec2((vPos.x - uMatB.x) / (uMatB.z - uMatB.x), (uMatB.w + vPos.z) / (uMatB.w - uMatB.y));
       int mat = 0;
       if (muv.x > 0.0 && muv.x < 1.0 && muv.y > 0.0 && muv.y < 1.0) mat = matAt(muv, wedge);
+      if (uSapporo && uHasShore && mat > 0) {
+        shoreM = coast(muv, vPos.xz);
+        if (mat == 15 && shoreM < .0) mat = 9;
+        if (shoreM > .0 && (mat == 4 || mat == 9 || mat == 12 || mat == 14 || mat == 17)) mat = 15;
+      }
       vec2 e = vec2(vPos.x, -vPos.z);
       float cg = cos(uGridRot), sg = sin(uGridRot);
       photo = groundMat(mat, photo, vPos.xz, vec2(cg * e.x + sg * e.y, -sg * e.x + cg * e.y), dist / max(uDetail, 0.05), gbump);
+      if (shoreM > -1.8 && (mat == 4 || mat == 9 || mat == 12 || mat == 14 || mat == 17))
+        photo = shoreFinish(photo, -shoreM, px, gbump, vPos.xz);
       gmat = mat;
       wet = mat == 15 ? 1.0 : 0.0;
     } else {
@@ -730,7 +790,7 @@ void main() {
     col = photo * mix(vec3(0.62, 0.66, 0.74), vec3(1.06, 1.03, 0.98), sh * sunUp);
     if (uGroundModel > 0.5 && uShade >= 1) col = groundRelief(col, gbump, v, sh * sunUp);
     alb = photo;
-    if (wet > 0.5) {                                                    // 川・池・水路
+    if (wet > 0.5 && !uSapporo) {                                        // 川・池・水路
       // 流れ: 川の流れの画像（向き・岸からの距離・速さ）から。画像のない地図は、ゆるい一定の向き
       vec2 muvw = vec2((vPos.x - uMatB.x) / (uMatB.z - uMatB.x), (uMatB.w + vPos.z) / (uMatB.w - uMatB.y));
       vec2 fe = vec2(0.6, -0.8);
@@ -861,7 +921,7 @@ void main() {
     col = photo * (hemi + uSunCol * diff * sh * (uShade >= 3 ? 0.66 : 0.55)) * 1.05;
     // 写真の暗いところ（窓ガラス）に空の映り込みをうっすら足す
     float glassy = smoothstep(0.42, 0.12, dot(photo, vec3(0.3, 0.55, 0.15))) * step(abs(n.y), 0.4);
-    if (glassy > 0.0 && uShade >= 1) {
+    if (glassy > 0.0 && uShade >= 1 && !uSapporo) {
       vec3 r = reflect(-v, n);
       float fres = pow(1.0 - max(dot(v, n), 0.0), 3.0);
       float kq = glassy * (uShade >= 3 ? 0.16 + 0.62 * fres : 0.04 + 0.3 * fres) * (1.0 - uNight);
@@ -871,7 +931,7 @@ void main() {
     }
     if (abs(n.y) < 0.45) { float ao = mix(0.8, 1.0, smoothstep(0.0, 3.5, hag)); col *= ao; photo *= ao; }   // 足元の陰
     alb = photo;
-    if (uNight > 0.0 && wall) {
+    if (uNight > 0.0 && wall && !uSapporo) {
       Win w = winLayout(vPos, n, hb, lay, fh);
       emis = windowNight(w, vPos, n, dist, cls, bh, fh);
       vec3 sg = signLights(w, hb, cls, bh, fh);
@@ -887,6 +947,8 @@ void main() {
     bool leaf = uLayer == 5 && vCol.g > vCol.r * 1.06;
     if (spray) {
       if (uSnow > 0.5 && uSnowOpt2.z > 0.5) discard;                     // 水面が凍る季節は、噴水を止めてある
+      // 近くでは独立した水滴が放物線を描く。着水部分の泡だけを元の形状に残す。
+      if (uSapporo && vCol.a > .984 && dist < 151. && nearestBasin(vPos).w > .0) discard;
       float jit = hash(gl_FragCoord.xy + fract(uTime) * 61.0);
       if (vCol.a > 0.984) {
         // 水の筋: 流れに沿って模様を動かし、すき間を抜く（吹き上げは上へ、落ちる水は下へ流れる）
@@ -906,6 +968,7 @@ void main() {
     if (leaf) {
       // 葉: 輪郭を葉むらの形に欠かし、葉のかたまりごとの濃淡を付ける
       float nz = noise3(vPos * 2.1) * 0.6 + noise3(vPos * 5.7) * 0.4;
+      if (uSapporo && vCol.b < vCol.r*1.1) base = seasonTint(base,nz-.5);
       float lod = clamp(1.4 - dist / 500.0, 0.0, 1.0);
       if (abs(dot(n, v)) < nz * 0.62 * lod) discard;
       base *= 0.74 + 0.52 * noise3(vPos * 1.3 + 7.0);
@@ -927,12 +990,13 @@ void main() {
         base = mix(base, mix(base * (needle ? 0.55 : 0.36), leafC, inLeaf), nearL);
         n = normalize(n + (vec3(lc.y, fract(lc.y * 7.3), fract(lc.y * 13.7)) - 0.5) * 0.9 * nearL * inLeaf);
       }
-      if (uSnow > 0.0 && vCol.b < vCol.r * 1.1 && uSnowOpt2.y > 0.5) {
+      float bare = uSapporo ? uSeason.z : uSnow;
+      if (bare > 0.0 && vCol.b < vCol.r * 1.1 && uSnowOpt2.y > 0.5) {
         // 冬の広葉樹: 葉を落として枝だけになる（近くでは枝のすき間から向こうが見える）。針葉樹は緑のまま
         float tw = noise3(vPos * 6.5) * 0.55 + noise3(vPos * 17.0) * 0.45;
-        float open = uSnow * clamp(1.25 - dist / 150.0, 0.0, 1.0);
+        float open = bare * clamp(1.25 - dist / 150.0, 0.0, 1.0);
         if (tw < 0.56 * open) discard;
-        base = mix(base, vec3(0.27, 0.23, 0.21) * (0.75 + 0.5 * tw), uSnow * 0.9);
+        base = mix(base, vec3(0.27, 0.23, 0.21) * (0.75 + 0.5 * tw), bare * 0.9);
       }
     }
     if (uLayer == 5 && !leaf && uShade >= 1 && dist < 90.0) {
@@ -986,7 +1050,31 @@ void main() {
         if (blind) curCol *= 1.0 - 0.16 * near * step(0.5, fract(wu.y * (w.rc.w - w.rc.z) * w.cs.y * 14.0));
         vec3 inner = (fac ? f1.rgb : vec3(0.13, 0.17, 0.22)) * (fac ? 0.8 + 0.4 * hash(w.cell + vec2(fh * 9.0, w.side)) :
                                                                  0.6 + 0.8 * hash(w.cell + vec2(fh * 9.0, w.side)));
-        inner = mix(inner, curCol * 0.6, cov);
+        if (uSapporo && g > .001) {
+          // 昼も視線をガラスの奥まで延ばす。覗き込むと床・天井と什器が見え、ブラインドは手前に残る。
+          float bays = cls == 1 ? 3. : (cls == 2 || cls == 9) ? 4. : cls == 4 ? 1. : 2.;
+          float inside = 1. - smoothstep(.028, .15, fwm);
+          if (inside > .0) {
+            vec3 d = vec3(-dot(v.xz, w.tg), -v.y, max(dot(v, n), .03));
+            vec3 o = vec3((mod(w.cell.x, bays) + w.f.x) * w.cs.x, w.f.y * w.cs.y, .0);
+            float light = roomLum(o, d, w.cs.x * bays, w.cs.y, mix(4.5, 7.5, cr), cls, cr);
+            inner *= mix(1., .5 + 1.27 * light, inside);
+          }
+          float edge = min(min(wu.x, 1. - wu.x), min(wu.y, 1. - wu.y));
+          inner *= 1. - .31 * inside * (1. - smoothstep(.0, .055, edge));
+          // 窓ごとの取り付け角とガラスのわずかなたわみ。窓に固定して視点移動時のちらつきを避ける。
+          vec2 id = w.cell + vec2(w.side, fh * 3.);
+          vec2 tilt = (vec2(hash(id + 2.3), hash(id + 7.1)) - .5) * .009;
+          tilt += (wu - .5) * (.0035 + .005 * cr) * inside;
+          glassN = normalize(n + vec3(w.tg.x * tilt.x, tilt.y, w.tg.y * tilt.x));
+          paneMask = g * (1. - w.frame);
+          sashMask = g * w.frame;
+          float coverage = (w.rc.y - w.rc.x) * (w.rc.w - w.rc.z);
+          coating = max(smoothstep(.32,.82,coverage), (finish == 2 || finish == 6) ? .87 : .0);
+          if (finish == 3 || finish == 4) coating = .08;
+          frameCol = mix(frameCol, frameCol * vec3(.96,1.0,1.055), .69);
+        }
+        inner = mix(inner, curCol * (uSapporo ? .48 : .6), cov);
         base = mix(base, mix(inner, frameCol, w.frame), g);
         glass = g * (1.0 - w.frame);
         gcell = w.cell + vec2(w.side, fh * 3.0);
@@ -1034,7 +1122,7 @@ void main() {
       base *= 1.0 - 0.07 * smoothstep(0.5, 0.9, vnoise(vec2(al * 3.0, vPos.y * 0.25)));
     }
     alb = base;
-    if (lampPart) emis = spray ? base * vec3(0.30, 0.38, 0.5) : base * 1.7;
+    if (lampPart) emis = spray ? base * (uSapporo ? vec3(.36,.696,.921) : vec3(.30,.38,.5)) : base * 1.7;
     if (lampPart && !spray && uLayer == 11 && dist < 14.0) {
       // 信号・街灯の LED: 近くでは粒の並びが見える
       vec2 lp = vec2(dot(vPos.xz, vec2(-n.z, n.x)), vPos.y) / 0.017;
@@ -1050,7 +1138,7 @@ void main() {
       float wrap = clamp(dot(n, uSunDir) * 0.6 + 0.4, 0.0, 1.0);          // 葉は光を通すので回り込ませる
       col = base * (hemi + uSunCol * wrap * sh);
       col += base * vec3(0.55, 0.62, 0.12) * pow(max(dot(-v, uSunDir), 0.0), 3.0) * 0.4 * sh * sunUp;
-    } else if (uLayer == 4 && n.y > 0.8) {
+    } else if (uLayer == 4 && n.y > 0.8 && !uSapporo) {
       // 水面: さざ波で空を映す
       vec2 q = vPos.xz * 0.9 + vec2(uTime * 0.25, uTime * 0.17);
       vec2 dn = vec2(vnoise(q + vec2(0.3, 0.0)) - vnoise(q - vec2(0.3, 0.0)), vnoise(q + vec2(0.0, 0.3)) - vnoise(q - vec2(0.0, 0.3)));
@@ -1067,7 +1155,7 @@ void main() {
     }
     if (spray) col = base * (hemi * 1.15 + uSunCol * (0.5 + 0.5 * diff) * mix(0.55, 1.0, sh));     // 水しぶきは光を散らすので、日かげでも白い
     else if (lampPart) col = max(col, base * 0.9);                       // 信号・車の灯は昼も色が分かるように
-    if (glass > 0.0 && uShade >= 1) {
+    if (glass > 0.0 && uShade >= 1 && !uSapporo) {
       // 窓ガラスの映り込み: 板ごとにわずかに向きが違い、空と向かいの街並みを映す
       vec3 gn = normalize(n + (vec3(hash(gcell + 1.7), hash(gcell + 5.3), hash(gcell + 9.1)) - 0.5) * 0.07);
       vec3 r = reflect(-v, gn);
@@ -1082,7 +1170,7 @@ void main() {
       if (uShade >= 3) col += glass * min(ggxSpec(gn, v, uSunDir, 0.18, 0.06), 5.0) * sh * uSunCol;       // ガラスに映る太陽
       else col += glass * pow(max(dot(r, uSunDir), 0.0), 60.0) * sh * uSunCol * 0.8;
     }
-    if (gloss > 0.0 && !lampPart && uShade >= 1) {                                      // 車の塗装のつや
+    if (gloss > 0.0 && !lampPart && uShade >= 1 && !uSapporo) {                         // 車の塗装のつや
       vec3 r = reflect(-v, n);
       float fres = pow(1.0 - max(dot(v, n), 0.0), 4.0);
       float kc = (0.05 + 0.3 * fres) * (1.0 - uNight * 0.8);
@@ -1100,10 +1188,121 @@ void main() {
   bool road = gnd > 0.5 && (gmat == 1 || gmat == 8);
   bool paved = gnd > 0.5 && (gmat == 2 || gmat == 6 || gmat == 7 || gmat == 3 || gmat == 11 || gmat == 16 || gmat == 17);
   bool waterS = gmat == 15 || (uMode == 0 && uLayer == 4);
+  bool realWater = uSapporo && waterS && !lampP;
+  float waterIce = .0;
+  if (realWater) {
+    if (uPlaneClip.y > .5) discard;
+    col = waterColor(v, n, sh, dist, px, waterDx, waterDy, uLayer == 4, shoreM, rnorm, reflM, reflRough, waterIce);
+    rtype = 2;
+    alb = col;
+  }
   bool surfL = uHasSurf.y > 0.5 && plain && uShade >= 1;
   bool surfM = uHasSurf.x > 0.5 && plain && uShade >= 3;
   float skyV = surfL ? vSky.a : 1.0;                         // 空の見える割合（焼き込み）
-  if (surfL) {
+  bool cityMat = uSapporo && plain && !lampP && !waterS && uLayer != 13;
+  vec3 localN = n;
+  float localRough = .7, localSpec = .07;
+  if (cityMat) {
+    vec3 mat = vMat.xyz;
+    if (uMode == 1) {
+      if (road) mat = vec3(.72, .036, 0.);
+      if (paved) mat = vec3(.57, .046, 0.);
+    }
+    bool leaf = uLayer == 5 && vCol.g > vCol.r * 1.06;
+    bool marking = uLayer == 3 || uLayer == 8;
+    vec3 ns = n;
+    if (uProp > 0 && dist < 125.) ns = parkFinish(n,alb,mat,px);
+    if (uLayer == 5 && !leaf && dist < 68.) {
+      ns = trunk(n,px,alb);
+      mat = vec3(.83,.031,.0);
+    }
+    if (gnd > .5 && (gmat == 4 || gmat == 13 || gmat == 14)) {
+      float turf = vnoise(vPos.xz*.104 + vnoise(vPos.xz*.87));
+      float dry = smoothstep(.61,.88,turf);
+      alb = mix(alb,vec3(dot(alb,vec3(.25,.59,.16))),.124);
+      alb *= mix(vec3(.803,.813,.946),vec3(1.067,.889,.827),dry) * (.92+.104*turf);
+      alb *= mix(vec3(1.),vec3(1.29,.93,1.02),max(uSeason.y,uSeason.z));
+      if (uMode == 4 && uHasShore) {
+        vec2 uv = vec2((vPos.x-uMatB.x)/(uMatB.z-uMatB.x), (vPos.z+uMatB.w)/(uMatB.w-uMatB.y));
+        float shore = coast(uv, vPos.xz);
+        if (shore > .0) discard;
+        if (shore > -1.76) alb = shoreFinish(alb,-shore,px,gbump,vPos.xz);
+      }
+      mat.x = .84;
+    }
+    if (uLayer == 1 && uWindows) {
+      vec3 wallAlb = alb;
+      ns = buildingFinish(n, finish, fh, px, dist, mat, wallAlb);
+      alb = mix(wallAlb, alb, max(paneMask, sashMask));
+    }
+    if (gnd > .5 && gmat == 17 && abs(vPos.x+21.)<48. && abs(vPos.z-66.)<45.)
+      plaza(vPos.xz,px,alb,gbump,mat.x,emis);
+    if (gnd > .5 && shoreM > -1.21 && !road) {
+      float damp = 1.-smoothstep(.025,.83,-shoreM+.13*(vnoise(vPos.xz*4.)-.5));
+      mat.x = mix(mat.x,.313,damp);
+      alb *= 1.-.156*damp;
+    }
+    bool domeSide = finish == 6 && solid && n.y < .6 && vCol.r < .48;
+    if (domeSide) {
+      atrium(n,v,px,alb,mat,emis,paneMask,sashMask,glassN);
+      coating = .991;
+    }
+    if (gnd > .5 && n.y > .72) ns = normalize(n - vec3(gbump.x, .0, gbump.y) * .8);
+    if (leaf) alb *= vec3(.98, 1.01, 1.11);
+    vec3 bounce = surfL ? vSky.rgb : vec3(.19,.18,.16) * (1. - max(n.y, .0));
+    col = cityDiffuse(alb, ns, v, sh, skyV, bounce, leaf);
+    // 画面上の指定色の白線が色を失わないよう退色を抑える。
+    if (marking) col = max(col, alb * .53);
+    // 面全体がガラスの部分（アピアの天窓・テレビ塔の展望台・車窓）。
+    float glazing = (uLayer == 1 || uLayer == 9) && !wall ?
+        (1. - smoothstep(.15, .27, mat.x)) * smoothstep(.052, .065, mat.y) * (1. - mat.z) : .0;
+    float clear = max(paneMask, glazing);
+    if (finish == 6 && n.y > .68 && glazing > .0) {
+      // 天窓のすぐ下の間接照明。ガラス枠は照明にせず、反射と光沢だけを残す。
+      vec2 axis = stationAxis(vPos.xz);
+      vec2 grid = abs(fract(axis+.5)-.5);
+      float band = 1. - smoothstep(.03,.16+px,abs(fract(axis.x*.33+.5)-.5));
+      float pass = smoothstep(.025,.094+px,min(grid.x,grid.y));
+      emis += mix(vec3(.352,.52,.738),vec3(.99,.68,.32),band)*(.41+.27*band)*pass*glazing;
+    }
+    float clearcoat = uLayer == 9 && mat.x < .42 ? 1.0 - glazing : .0;
+    float frame = sashMask * ((finish == 3 || finish == 4) ? .25 : 1.);
+    mat = mix(mat, vec3(.29, .072, .51), frame);
+    mat = mix(mat, vec3(.112 + .047 * (1. - coating), .065, .0), clear);
+    vec3 nf = normalize(mix(ns, glassN, clear));
+    vec3 vr = dot(nf, v) < .0 ? -nf : nf;
+    if (wet > .15 && px < .0105 && (clear > .18 || clearcoat > .1)) {
+      float bead;
+      vr = raindrops(vr,vPos,px,bead);
+      col += (.027+.042*max(.0,dot(vr,uSunDir)))*bead*vec3(.89,.962,1.08);
+    }
+    float rough = mix(mat.x, min(mat.x, .34), wet * .60);
+    float nv = clamp(dot(vr,v), .0, 1.);
+    float edge = pow(1. - nv, 4.);
+    float metal = mat.z;
+    float f0 = mix(mat.y, .48, metal);
+    vec3 tint = mix(vec3(1.), alb / max(max(alb.r, max(alb.g, alb.b)), .07), metal);
+    float sunSpec = min(ggxSpec(vr, v, uSunDir, max(.105,rough), f0), 12.);
+    float gloss = (1. - smoothstep(.28, .72, rough));
+    localN = vr;
+    localRough = max(.108,rough);
+    localSpec = mix(.085, .83, gloss) * (1. + .47*metal);
+    float reflectivity = mix(f0 * .94, .55, edge) * gloss * (.27 + .59 * metal);
+    if (clearcoat > .0) reflectivity = max(reflectivity, (.132 + .56 * edge) * clearcoat);
+    float reflectionGlass = mix(.365, .553, coating) + (.49 - .18 * coating) * edge;
+    reflectivity = mix(reflectivity, max(reflectionGlass, glazing * .56 + .36 * edge), clear);
+    reflectivity *= (1. - (.38 + .19 * smoothstep(.04,.55,length(emis))) * uNight);
+    if (reflectivity > .012 && !leaf && (gnd < .5 || glazing > .35) && !marking) {
+      rnorm = vr;
+      reflRough = rough;
+      col *= 1. - reflectivity * mix(.76, .94, clear);
+      if (uSSR > .5) { reflM = reflectivity; rtype = 1; }
+      else col += dome(reflect(-v, vr)).rgb * reflectivity * tint;
+    }
+    vec3 spec = uSunCol * sunSpec * tint * sh * sunUp * (1. - .91 * uOvercast);
+    col += spec * mix(.48, 1., gloss) * (1. - uNight);
+    if (uSel > .0 && abs(vFeat - uSel) < .5) col = mix(col, vec3(1., .55, .12), .47);
+  } else if (surfL && !(uSapporo && waterS)) {
     // 空からの光（日かげの明るさ）は、空が見える割合だけ届く。通りの谷間・軒下・木の下・建物の足元が暗くなる。
     // 直射日光は影の計算に任せる
     float occ = (1.0 - skyV) * (uLayer == 5 ? 0.45 : 1.0);  // 葉は光を通すので、木の中は真っ暗にはならない
@@ -1113,7 +1312,7 @@ void main() {
     vec3 bounce = vSky.rgb * (uSunCol * sunUp * (1.0 - 0.7 * uOvercast) * 0.42 + uAmb * 0.30);
     col += alb * bounce * (1.0 - uNight);
   }
-  if (uShade >= 3 && plain) {
+  if (uShade >= 3 && plain && !uSapporo) {
     float dayK = sunUp * (1.0 - uOvercast) * (1.0 - uNight);
     if (dayK > 0.0 && surfM) {
       // 日かげは、青空の色を帯びる（空が見えない所ほど弱い）
@@ -1162,7 +1361,16 @@ void main() {
       cov = smoothstep(0.45 - (sQ - 1.0) * 0.3, 0.8 - (sQ - 1.0) * 0.3, n.y);                                 // 屋根・屋上・塀の上など、上を向いた面
       if (uLayer == 1 || uMode == 2) cov *= uSnowOpt2.x;
     }
+    if (realWater) {
+      vec2 wnd = mat2(.86,.51,-.51,.86)*vPos.xz;
+      float drift = vnoise(wnd*vec2(.19,.75))*.67 + vnoise(wnd*vec2(.73,4.7))*.33;
+      float lay = mix(big,drift,.31)*.76 + mid*.24;
+      cov = smoothstep(.465,.687,lay + .19*(sQ-1.)) * waterIce;
+      // 凍って噴流を止めた水盤には、池より厚く雪がたまる。
+      if (uLayer==4) cov=max(cov,waterIce*smoothstep(.244,.527,lay+.06+.14*(sQ-1.)));
+    }
     snowAmt = clamp(cov, 0.0, 1.0) * smoothstep(0.0, 1.0, uSnow);
+    if (!waterS) snowAmt *= mix(.07,1.,exposed);
     if (snowAmt > 0.0) {
       float pkd = road ? 1.0 : paved ? 0.4 : 0.0;                                                          // 踏み固められた雪は灰色がかる
       vec3 sAlb = mix(vec3(0.94, 0.95, 0.97), vec3(0.76, 0.755, 0.75) * (0.92 + 0.16 * mid), pkd);
@@ -1187,23 +1395,31 @@ void main() {
       }
       vec3 skyL = uAmb * mix(vec3(0.94, 1.0, 1.10), vec3(1.16, 1.15, 1.13), uOvercast) * (0.8 + 0.4 * clamp(sn.y, 0.0, 1.0));   // 晴れた日の影の中の雪は、空の色で青みがかる
       vec3 sLit = sAlb * (skyL + uSunCol * max(dot(sn, uSunDir), 0.0) * sh * 0.62);
+      if (uSapporo) {
+        // 雪面だけが白く飛ばないように、空からの拡散光と直射を別々の強度で合成。
+        float sun = max(dot(sn,uSunDir),.0)*sh;
+        vec3 blue = skyL * mix(vec3(.858,.90,.94),vec3(.88),uOvercast);
+        sLit = sAlb*sqrt(blue*blue+uSunCol*uSunCol*sun*.684);
+        sLit *= (.953+.041*mid+.043*big)*(.88+.12*skyV);
+        if (realWater) sLit *= vec3(.916,.955,.985);
+      }
       if (dist < 45.0 && n.y > 0.7) {                                                                         // 雪のきらめき
         float spk = step(0.9968, hash(floor(vPos.xz * 150.0)));
         sLit += spk * uSunCol * sh * sunUp * (1.0 - uOvercast) * pow(max(dot(reflect(-v, sn), uSunDir), 0.0), 5.0) * 1.4;
       }
       col = mix(col, sLit, snowAmt);
       alb = mix(alb, sAlb, snowAmt);
-      if (road) refl = 0.10 * uSnow * (0.4 + 0.6 * snowAmt) * pow(1.0 - max(dot(v, n), 0.0), 4.0);           // 凍った路面のかすかな照り
+      if (road) refl = 0.10 * uSnow * exposed * (0.4 + 0.6 * snowAmt) * pow(1.0 - max(dot(v, n), 0.0), 4.0);           // 凍った路面のかすかな照り
     }
     if (road && sRoad == 2) {                                                                                 // 除雪済みの車道: 解けた水で濡れて黒い
-      float wk = uSnow * (1.0 - snowAmt);
+      float wk = uSnow * exposed * (1.0 - snowAmt);
       col *= mix(1.0, 0.66, wk);
       alb *= mix(1.0, 0.66, wk);
       refl = max(refl, 0.55 * wk * mix(0.42, 1.0, puddle(vPos.xz)) * (0.045 + 0.955 * pow(1.0 - max(dot(v, n), 0.0), 3.6)));
     }
   }
   if (uWet > 0.0 && plain) {
-    float wetK = uWet * (1.0 - snowAmt);
+    float wetK = wet * (1.0 - snowAmt);
     float dk = 0.85;                                                                                          // 濡れると色が濃くなる（しみ込む材質ほど暗い）
     if (gnd > 0.5) dk = (road || gmat == 17) ? 0.56 : (gmat == 4 || gmat == 14) ? 0.90 : waterS ? 1.0 : 0.68;
     else if (uLayer == 1 || uMode == 2) dk = mix(0.92, 0.78, smoothstep(0.3, 0.8, n.y));
@@ -1216,7 +1432,9 @@ void main() {
       if (surfM) pud *= clamp(vMat.a * 1.25, 0.0, 1.0);
       float fr = 0.045 + 0.955 * pow(1.0 - max(dot(v, n), 0.0), 3.6);
       float frP = mix(fr, 0.30 + 0.70 * fr, pud);                  // 水たまりの水面は鏡のよう（路面の色が消え、映り込みが主になる）
-      refl = max(refl, wetK * ((road || paved) ? 1.0 : gmat == 0 ? 0.7 : 0.35) * mix(0.42 * fr, frP, pud));
+      float strength = (road || paved) ? 1.0 : gmat == 0 ? 0.7 : 0.35;
+      if (uSapporo && (uLayer == 3 || uLayer == 8)) strength = .82;
+      refl = max(refl, wetK * strength * mix(0.42 * fr, frP, pud));
       col *= 1.0 - 0.55 * pud * wetK;
       if (uShade >= 3) col += uSunCol * min(ggxSpec(n, v, uSunDir, mix(0.32, 0.12, pud), 0.04), 6.0) * wetK * sh * sunUp * (1.0 - uOvercast) * (1.0 - uNight);
       alb *= 1.0 - 0.55 * pud * wetK;
@@ -1224,7 +1442,7 @@ void main() {
       col += wetK * 0.10 * uHorizon * pow(1.0 - max(dot(v, n), 0.0), 3.0);                                    // 濡れた屋根・車のつや
     }
   }
-  if (surfM && !lampP) {
+  if (surfM && !lampP && !uSapporo) {
     // ---- 地図の材質（v1.2 SURF）による光の反射: 太陽の照り返し・空の映り込み・雨に濡れたつや
     float wetA = uWet * (1.0 - snowAmt);
     float rough = vMat.r, f0 = vMat.g, metal = vMat.b, holds = vMat.a;
@@ -1258,6 +1476,13 @@ void main() {
       col *= 1.0 - 0.45 * pudW * wetA;
     }
   }
+  if (cityMat && gnd < .5 && n.y > .85 && vMat.a > .05 && uWet > .0) {
+    float wetA = wet * (1. - snowAmt);
+    float pudW = vMat.a * puddle(vPos.xz);
+    float fr = .045 + .955 * pow(1. - clamp(dot(n,v),.0,1.), 3.6);
+    refl = max(refl, wetA * vMat.a * mix(.4 * fr, .30 + .7 * fr, pudW));
+    col *= 1. - .45 * pudW * wetA;
+  }
   reflM *= 1.0 - snowAmt;
   if (reflM > refl) refl = reflM; else rtype = 0;
   if (uOvercast > 0.0) col = mix(col, vec3(dot(col, vec3(0.3, 0.55, 0.15))), 0.14 * uOvercast);
@@ -1273,9 +1498,58 @@ void main() {
     vec3 moon = vec3(0.045, 0.052, 0.085) * (0.55 + 0.45 * max(n.y, 0.0)) + vec3(0.03, 0.035, 0.05) * sh * max(dot(n, uSunDir), 0.0);
     vec3 city = vec3(0.03, 0.026, 0.022) + area * 0.6 * exp(-max(hag, 0.0) / 60.0);
     vec3 nightCol = alb * ((moon + city) * mix(0.25, 1.0, skyV) + lamp) + emis;
+    if (cityMat || realWater) {
+      bool leaf = uLayer == 5 && vCol.g > vCol.r * 1.06;
+      bool hard = gnd > .5 || uLayer == 3 || uLayer == 8 || (uProp == 3 && n.y > .8);
+      float damp = hard ? wet * (1. - snowAmt) : .0;
+      float fade = (1. - smoothstep(194., 490., dist)) * step(1.,uLampMap.z);
+      if (realWater) {
+        localN = rnorm;
+        localRough = max(.171,reflRough+.055);
+        localSpec = mix(.84,.46,waterIce)*(1.-.92*snowAmt);
+      } else if (hard) {
+        float pool = damp > .0 ? puddle(vPos.xz) : .0;
+        vec2 film = vec2(vnoise(vPos.xz*13.),vnoise(vPos.xz*14.-13.))-.5;
+        film *= .081*(1.-.72*pool)*(1.-smoothstep(.018,.11,px));
+        if (uRain > .0 && dist < 38.) film += rainWaves(vPos.xz,uTime,px)*.091*uRain*pool;
+        localN = normalize(mix(localN,n,.53*damp) + vec3(film.x,.0,film.y)*damp);
+        localRough = mix(.551-.09*snowAmt,.376-.216*pool,damp);
+        localSpec = mix(.041+.13*snowAmt,.77+.26*pool,damp);
+      }
+      // 拡散光はエネルギーとして加算し、鏡面のハイライトは光源の色を保つ。
+      vec3 energy, glint;
+      localLights(vPos,localN,v,dist,localRough,localSpec,px,leaf ? .88 : .0,energy,glint);
+      if (realWater) {
+        nightCol = col + lamp*.048 + vec3(.052,.106,.138)*sqrt(energy);
+        if (waterIce>.0) {
+          vec3 frost = mix(vec3(.24,.46,.57),vec3(.876,.906,.978),snowAmt);
+          vec3 reflected = vec3(.093,.113,.166)+.23*area+lamp*.23;
+          nightCol = mix(nightCol,max(nightCol,frost*sqrt(energy+reflected*reflected)),waterIce);
+        }
+      } else {
+        vec3 city = cityNight(alb, n, skyV, sh, hag, hb, finish, lamp*(1.-.67*fade), area, vec3(.0));
+        vec3 lit = sqrt(max(vec3(.0), city*city + alb*alb*energy));
+        nightCol = lit * (1. - .29*damp) + emis;
+      }
+      nightCol += glint * inversesqrt(glint+.077) * (realWater ? .63 : .50);
+    }
     col = mix(col, nightCol, uNight);
   }
-  float fog = (1.0 - exp(-pow(dist * uFog, 2.0))) * (1.0 - 0.45 * uNight);   // 夜は遠くの明かりまで見通せる
+  if (cityMat && (uProp==3 || uProp==1) && dist < 99. && n.y < .72 && uWaterLevel.y>.5)
+    col=lightFromWater(col,alb,n,dist,px);
+  if (uSapporo && uUnderCount>0 && dist < 34. && !waterS &&
+        (gnd>.5 || uLayer==3 || uLayer==8 || uLayer==12)) {
+    float contact = vehicleContact(vPos)*(1.-smoothstep(22.,32.,dist));
+    col *= 1.-contact*.86;
+    refl *= 1.-contact*.94;
+  }
+  // 上空では地表付近の濃い靄を通る割合が小さい。高度に対して指数減衰する密度の積分。
+  float airPath = dist;
+  if (uSapporo && uCam.y > 120.) {
+    float h = max(.001,(uCam.y-120.)*.00110);
+    airPath *= mix((1.-exp(-h))/h,1.,.66*uOvercast);
+  }
+  float fog = (1.0 - exp(-pow(airPath * uFog, 2.0))) * (1.0 - 0.45 * uNight);   // 夜は遠くの明かりまで見通せる
   if (refl > 0.0 && uSSR < 0.5) {                // 仕上げが使えないとき: 空の色だけを映す
     vec3 rr = reflect(-v, n);
     col += refl * mix(uHorizon, uZenith, pow(clamp(rr.y, 0.0, 1.0), 0.55));
@@ -1286,27 +1560,89 @@ void main() {
     float glare = pow(max(dot(-v, uSunDir), 0.0), 6.0) * (1.0 - uOvercast) * clamp(1.0 - 2.0 * uNight, 0.0, 1.0);
     fogC = uHorizon + uSunCol * 0.22 * glare;
     float haze = (1.0 - exp(-dist * 0.00011)) * 0.5 * (1.0 - 0.7 * uNight);
+    if (uSapporo) {
+      haze = (1. - exp(-airPath * .00040)) * .47 * (1. - .74 * uNight);
+      // 雪中の街明かりは細かな氷粒で散乱し、通りの奥から低い雲までつながる。
+      float soft=(1.-exp(-.00158*airPath))*uFall;
+      haze=mix(haze,.78,soft);
+      fogC+=vec3(.079,.085,.122)*uNight*soft;
+    }
     col = mix(col, mix(uHorizon, uZenith, 0.3) + uSunCol * 0.10 * glare, haze);
     refl *= 1.0 - haze;
   }
   vec3 outc = mix(col, fogC, fog);
-  if (uDraw > 0.0) {                             // 描画距離の端は、その向きの空の色へなじませる
+  if (uSapporo && (uLayer == 7 || uLayer == 1)) {
+    // 外周の山腹に林の濃淡をつける。遠景に重なる境界も、手前の尾根と建物は残す。
+    float side = max(abs(vPos.x),abs(vPos.z));
+    float height = uLayer == 1 ? vPos.y-hb : vPos.y;
+    float woods = smoothstep(2280.,2900.,side) * smoothstep(18.,78.,height);
+    if (woods > .0) {
+      float crown = .32*vnoise(vPos.xz*.017) + .42*vnoise(vPos.xz*.048) + .26*vnoise(vPos.xz*.143);
+      float lighting = max(.0,dot(uSunDir,n))*(1.-uOvercast);
+      vec3 leaf = mix(vec3(.067,.118,.091), vec3(.133,.224,.169),crown);
+      float frost = uSnow*smoothstep(.42,.91,n.y+.13*crown);
+      leaf = mix(leaf,vec3(.664,.731,.825),frost*(.56+.42*crown));
+      leaf *= vec3(.67,.74,.894)+1.10*lighting*uSunCol;
+      leaf = mix(leaf,vec3(.031,.042,.062) + uSnow*.039, uNight);
+      float hr = 1.-exp(-(.00007+.00024*uOvercast)*dist-.15);
+      float glow = pow(max(.0,dot(-v,uSunDir)),5.)*(1.-uOvercast);
+      vec3 land = mix(leaf,mix(uHorizon,uZenith,.40)+.17*uSunCol*glow,hr);
+      float across = smoothstep(3460.,4250.,side) * (1.-smoothstep(680.,1550.,uCam.y));
+      land = mix(land,dome(-v).rgb,.37*across);
+      if (uLayer == 1) woods *= (.23+.39*smoothstep(2350.,4200.,dist))*(1.-.69*uNight);
+      outc = mix(outc,land,woods);
+    }
+  }
+  if (uTownFade != 0) {
+    // 郊外の建物は最後の数街区で遠景へ引き継ぐ。地上近くの物は残す。
+    float side = max(abs(vPos.x),abs(vPos.z));
+    float exterior = smoothstep(3530.,4285.,side)*smoothstep(490.,1140.,dist);
+    if (uTownFade == 2) {
+      // 望遠では地形用の低解像度の空を混ぜず、背後に既に描いた高精細な遠景を見せる。
+      float fade = max(exterior,uDraw>.0 ? smoothstep(uDraw-uDrawW,uDraw,dd) : .0);
+      if (fade > .0) {
+        float choice = uLayer == 1 && fid > .5 ? fh : fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711,.00584))));
+        if (choice <= fade) discard;
+      }
+    } else if (exterior > .0) {
+      outc = mix(outc,dome(-v).rgb,exterior);
+      refl *= 1.-exterior;
+    }
+  }
+  if (uDraw > 0.0 && uTownFade != 2) {          // 描画距離の端は、その向きの空の色へなじませる
     vec3 sd = -v;
     vec3 sky = sd.y < 0.0 ? uHorizon * mix(1.0, 0.93, smoothstep(0.0, 0.05, -sd.y))
                           : mix(uHorizon, uZenith, pow(clamp(sd.y, 0.0, 1.0), 0.55));
     if (uShade >= 3) sky = skyReal(sd);
     sky += vec3(0.11, 0.065, 0.035) * uNight * exp(-max(sd.y, 0.0) * 9.0);
+    if (uSapporo && dd >= uDraw-uDrawW) sky = dome(sd).rgb;
     outc = mix(outc, sky, smoothstep(uDraw - uDrawW, uDraw, dd));
     refl *= 1.0 - smoothstep(uDraw - uDrawW, uDraw, dd);
   }
   outColor = vec4(outc, uSSR > 0.5 ? (refl > 0.0 ? refl + 2.0 * float(rtype) : 0.0) : 1.0);
   outNrm = vec4(rnorm, 1.0);
+  if (uSapporo && uSSR > .5) {
+    // 反射率で重み付けすれば、MSAA で窓と壁が混ざった画素でも種類・法線を復元できる。
+    outColor.a = clamp(refl, .0, 1.);
+    if (rtype==0 && refl>.0) reflRough = .43-.30*puddle(vPos.xz);
+    outNrm = vec4(rnorm, float(rtype) + reflRough * .8) * outColor.a;
+  }
 }"""
 
 depthVS = """#version 330 core
 layout(location=0) in vec3 aPos;
+layout(location=1) in vec4 aCol;
+layout(location=3) in vec2 aUv;
 uniform mat4 uLightVP;
-void main() { gl_Position = uLightVP * vec4(aPos, 1.0); }"""
+uniform int uTreeDepth;
+""" + vehicles.VERTEX + """
+void main() {
+  vec4 q = uLightVP * vec4(uCarMode > 0 ? vehiclePosition(aPos) : aPos,1.);
+  if (uCarMode < 0 && nearby(aUv)) q = vec4(2.,2.,2.,1.);
+  if (uTreeDepth > 0 && aCol.g > aCol.r * 1.06 &&
+      (uTreeDepth == 1 || aCol.b < aCol.r*1.1)) q = vec4(2.,2.,2.,1.);
+  gl_Position = q;
+}"""
 
 depthFS = """#version 330 core
 out vec4 o;
@@ -1318,9 +1654,31 @@ layout(location=1) in vec3 aCol;
 layout(location=2) in vec2 aSB;      // 大きさ（m）, 点滅
 uniform mat4 uVP; uniform float uPx, uTime, uNight;
 uniform vec3 uDrawC; uniform float uDraw, uDrawW;   // 描画距離（0 = 無制限）
+uniform bool uSapporo;
+uniform vec4 uGlowClip;
+uniform vec3 uEye;
+uniform ivec3 uGlowLayers;
+uniform float uHaze;
 out vec3 vC; out float vA;
+out float vHalo;
 void main() {
   vec4 c = uVP * vec4(aPos, 1.0);
+  vHalo = 0.;
+  bool hidden = false;
+  if (uSapporo) {
+    // 深度を灯具表面のすぐ手前に置く。壁の後ろの灯は隠したままにする。
+    vec3 v = uEye - aPos;
+    float size = aSB.x;
+    float offset = size < .65 ? .135 : .255;
+    c = uVP * vec4(aPos + v * offset / max(.75,length(v)), 1.);
+    vHalo = .42 + .58 * smoothstep(.37,1.3,size);
+    bool spray = size > 2. && aCol.b > .99 && aCol.r < .85;
+    bool car = abs(size-.55)<.004 || abs(size-.4)<.004;
+    hidden = (car && uGlowLayers.x == 0) || (spray && uGlowLayers.y == 0)
+           || (aCol.g < .63 && size > 2.1 && aSB.y < .5 && uGlowLayers.z == 0)
+           || (uGlowClip.y > .5 && dot(uGlowClip, vec4(aPos,1.)) < .018);
+    if (spray) vHalo = .125;
+  }
   gl_Position = c;
   float px = aSB.x * uPx / max(c.w, 0.5) * 1.7;            // にじみを含めた直径（画素）
   gl_PointSize = clamp(px, 2.5, 110.0);
@@ -1328,15 +1686,42 @@ void main() {
   vA = uNight * blink * clamp(px / 2.5, 0.25, 1.0) * (1.0 - smoothstep(1500.0, 3500.0, c.w));
   if (uDraw > 0.0) vA *= 1.0 - smoothstep(uDraw - uDrawW, uDraw, length(aPos - uDrawC));
   vC = aCol;
+  if (uSapporo) {
+    if (hidden || vA <= .0001) gl_Position = vec4(2.,2.,2.,1.);
+    gl_PointSize = clamp(px*(1.94+.95*uHaze), 3.4, 182.);
+    vA *= mix(.68, 1., smoothstep(.6, 3.5, px));
+    vC = pow(max(aCol,vec3(.0)),vec3(1.42));
+  }
 }"""
 
 glowFS = """#version 330 core
 in vec3 vC; in float vA;
+in float vHalo;
+uniform bool uSapporo;
+uniform float uHaze;
+uniform vec4 uGlowClip;
 out vec4 o;
 void main() {
   vec2 q = gl_PointCoord * 2.0 - 1.0;
   float r2 = dot(q, q);
   if (r2 > 1.0) discard;
+  if (uSapporo) {
+    float r = sqrt(r2);
+    float hot = exp(-r2*211.);
+    float veil = (exp(-r*5.)-.006738) * (.49+.312*uHaze);
+    if (uGlowClip.y > .5) {
+      // 鏡像は縮小と波面で平均される前の光束。主画面のフレアは映さない。
+      vec3 flux = vC * (34.*exp(-r2*53.) + 2.4*veil);
+      o = vec4(flux*vA*vHalo,1.);
+      return;
+    }
+    float flare = exp(-abs(q.y)*89.) * exp(-abs(q.x)*3.12) * (.22+.09*uHaze);
+    float streak = exp(-abs(abs(q.x)-abs(q.y))*65.) * exp(-r*5.) * .22;
+    float rim = 1.-smoothstep(.78,1.,r);
+    vec3 light = vC*(hot*1.86 + veil + (flare+streak)*rim) + vec3(hot*.152);
+    o = vec4(light*vA*vHalo,1.);
+    return;
+  }
   float core = exp(-r2 * 22.0), halo = exp(-r2 * 6.0) * 0.16 + (1.0 - r2) * 0.02;
   o = vec4((vC * (core * 1.4 + halo) + vec3(core * 0.6)) * vA, 1.0);
 }"""
@@ -1355,7 +1740,8 @@ uniform float uNight, uTime;
 uniform float uOvercast;      // 1 = 雨や雪の曇り空
 uniform float uAlpha;         // 書き出す α（仕上げを通すときは 0 = 映り込みなし）
 uniform int uShade;           // シェーダー（3 以上 = 大気の散乱をまねた空・太陽の円盤）
-out vec4 o;
+layout(location=0) out vec4 o;
+layout(location=1) out vec4 oNrm;
 //@SKY
 float h3(vec3 p) { return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }
 float h2(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
@@ -1409,6 +1795,7 @@ void main() {
     col += vec3(st) * uNight * (1.0 - cloud) * 0.8;
   }
   o = vec4(col, uAlpha);
+  oNrm = vec4(0.);
 }"""
 
 
@@ -1458,16 +1845,35 @@ compFS = """#version 330 core
 in vec2 vUv;
 uniform sampler2D uScene, uBloom, uAO; uniform float uBloomAmt, uNight, uAOAmt;
 uniform int uShade;                  // 4 = 写実（フィルム調の階調）
+uniform bool uSapporo;
 uniform sampler2D uRays;             // 太陽の光の筋（半分の解像度）
 uniform float uRayAmt, uFlare, uAspect;
 uniform vec3 uSunUv, uSunCol;        // 画面の中の太陽の位置（xy）
 uniform sampler2D uDepthF;           // 奥行き（太陽が建物に隠れているかを見る）
+uniform bool uBeams;
+uniform vec2 uBeamNF;
+uniform sampler2D uMeter;
+uniform float uDiskHeight;
 out vec4 o;
 float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
 vec3 shoulder(vec3 x) {
   const float a = 0.8;
   vec3 h = a + (1.0 - a) * tanh((x - a) / (1.0 - a));
   return mix(x, h, step(a, x));
+}
+// 雲の縁・雪・太陽の白を区別できるように、白飛びしやすい部分を緩やかに圧縮する。
+// 開始位置の傾きが 1 のため継ぎ目を作らず、夜の街灯の色も残る。
+vec3 skyFilm(vec3 x) {
+  x = max(x,.0);
+  float photo = uShade >= 4 ? 1. : .0;
+  float lum = dot(x,vec3(.26,.63,.11));
+  x = max(mix(vec3(lum),x,1.+.041*photo),.0);
+  vec3 m = min(x,1.);
+  vec3 graded = mix(x, m*m*(3.-2.*m), photo*.11*(1.-step(1.,x)));
+  float a = .771-.037*photo+.047*uNight;
+  float scale = 1.-a;
+  vec3 head = 1.-scale*pow(1.+max(graded-a,.0)/(1.62*scale), vec3(-1.62));
+  return mix(graded, head, step(a,graded));
 }
 // フィルム調の階調: 暗部を少し締め、明るい所はゆるやかに白へ近づける
 vec3 film(vec3 x) {
@@ -1485,7 +1891,7 @@ vec3 sharpen(vec3 c) {
   vec3 d = texture(uScene, vUv + vec2(px.x, 0.0)).rgb, e = texture(uScene, vUv - vec2(px.x, 0.0)).rgb;
   vec3 mn = min(c, min(min(a, b), min(d, e))), mx = max(c, max(max(a, b), max(d, e)));
   vec3 amp = sqrt(clamp(min(mn, 1.0 - min(mx, 1.0)) / max(mx, 1e-4), 0.0, 1.0));
-  vec3 w = -amp * 0.16;                                      // 強さ（0.2 でかなり強い）
+  vec3 w = -amp * (uSapporo ? .082 : .16);
   return max((c + (a + b + d + e) * w) / (1.0 + 4.0 * w), 0.0);
 }
 // ---- レンズフレア: カメラのレンズの中で、太陽の光が反射してできる像
@@ -1501,21 +1907,36 @@ float sunVisible() {
 }
 float hexD(vec2 p) { p = abs(p); return max(p.x * 0.866 + p.y * 0.5, p.y); }      // 絞りの羽根の形（六角形）
 vec3 lensFlare(vec2 uv) {
-  float vis = sunVisible();
+  vec2 s = uSunUv.xy;
+  float vis;
+  if (uSapporo) {
+    vec4 meter = textureLod(uMeter,vec2(.5),5.);
+    vis = meter.z / max(.0001,meter.w);
+    if (vis < .0001) return vec3(.0);
+    // 部分的に欠けた太陽なら、光が届いている部分の中心を光条の起点にする。
+    s = meter.xy/meter.z;
+  } else vis = sunVisible();
   if (vis <= 0.0) return vec3(0.0);
   vec2 asp = vec2(uAspect, 1.0);
-  vec2 s = uSunUv.xy, toC = 0.5 - s;                       // 太陽 → 画面の中心
-  float edge = smoothstep(0.0, 0.12, min(min(s.x, 1.0 - s.x), min(s.y, 1.0 - s.y)));
+  vec2 toC = 0.5 - s;                       // 太陽 → 画面の中心
+  float edge = smoothstep(0.0, uSapporo ? .077 : .12, min(min(s.x, 1.0 - s.x), min(s.y, 1.0 - s.y)));
   float k = uFlare * vis * edge;
   vec3 warm = normalize(uSunCol + 0.05) * 1.7;
   vec3 fl = vec3(0.0);
   vec2 d0 = (uv - s) * asp;
-  float r0 = length(d0), ang = atan(d0.y, d0.x);
+  float r0 = length(d0), ang = atan(d0.y, d0.x + 1e-10);
   // 太陽のまわりのにじみと、絞りの羽根でできる光の筋（6 本 ＋ 細かい筋）
-  fl += warm * (exp(-r0 * 14.0) * 0.6 + exp(-r0 * 4.5) * 0.07);
+  fl += warm * (exp(-r0 * 14.0) * (uSapporo ? .31 : .6) + exp(-r0 * 4.5) * 0.07);
   float star = pow(abs(cos(ang * 3.0)), 90.0) + 0.5 * pow(abs(cos(ang * 3.0 + 0.52)), 160.0);
   star += 0.12 * pow(abs(sin(ang * 11.0 + 1.3)), 60.0);
-  fl += warm * star * exp(-r0 * 5.5) * 0.30;
+  if (uSapporo) {
+    // 微細な光条は望遠で円盤が大きくなるにつれ散らす。
+    float aperture = 1.-smoothstep(.009,.10,uDiskHeight);
+    float fringe = pow(abs(cos(ang*7.+.22)),78.);
+    float iris = .17+.22*aperture+.15*(1.-vis);
+    fl += warm * (star*.69 + fringe*.5) * exp(-r0*9.4) * iris;
+    fl += warm * vec3(.91,.72,.41) * exp(-abs(d0.y)*222.-r0*4.9)*.142*aperture;
+  } else fl += warm * star * exp(-r0 * 5.5) * 0.30;
   // ゴースト: 太陽と画面の中心を結ぶ線の上に並ぶ、色の付いた六角形や丸い像
   const int NG = 7;
   float gp[NG] = float[](0.45, 0.72, 1.05, 1.35, 1.6, 1.85, 2.3);
@@ -1525,17 +1946,38 @@ vec3 lensFlare(vec2 uv) {
   for (int i = 0; i < NG; i++) {
     vec2 c = s + toC * gp[i];
     float d = (i % 2 == 0 ? hexD((uv - c) * asp) : length((uv - c) * asp)) / gs[i];
-    float disc = smoothstep(1.0, 0.82, d) * (0.55 + 0.45 * d * d);           // 縁のほうが少し明るい
-    fl += gc[i] * disc * 0.22 * (1.0 - 0.06 * float(i));
+    float disc = (1.-smoothstep(.82, 1., d)) * (0.55 + 0.45 * d * d);           // 縁のほうが少し明るい
+    float gain = uSapporo ? .113*smoothstep(.028,.35,length(toC*asp)) : .22;
+    fl += gc[i] * disc * gain * (1.0 - 0.06 * float(i));
   }
   // 光の輪（ハロー）: 太陽の反対側に大きく、縁が虹色に分かれる
   vec2 hc = s + toC * 1.0;
   float hd = length((uv - hc) * asp);
-  vec3 halo = vec3(smoothstep(0.03, 0.0, abs(hd - 0.40)), smoothstep(0.03, 0.0, abs(hd - 0.41)), smoothstep(0.03, 0.0, abs(hd - 0.42)));
-  fl += halo * 0.10 * (0.6 + 0.4 * cos(atan(uv.y - hc.y, uv.x - hc.x) * 2.0 + 1.0));
+  vec3 halo = 1.-smoothstep(.0,.03,abs(hd-vec3(.40,.41,.42)));
+  fl += halo * (uSapporo ? .036 : .10) * (0.6 + 0.4 * cos(atan(uv.y - hc.y, uv.x - hc.x + 1e-10) * 2.0 + 1.0));
   // まぶしさで、画面全体がうっすら白くかすむ（太陽が中心に近いほど強い）
   fl += warm * 0.02 * (1.0 - smoothstep(0.0, 0.7, length(toC * asp)));
-  return fl * k;
+  return fl * k * (uSapporo ? .79 : 1.);
+}
+vec3 scattering(vec2 uv) {
+  float depth = textureLod(uDepthF,uv,.0).r;
+  float z = uBeamNF.x*uBeamNF.y / (uBeamNF.y-depth*(uBeamNF.y-uBeamNF.x));
+  float d = log2(1.+min(z,226.));
+  ivec2 size = textureSize(uRays,0);
+  vec2 q = uv*vec2(size)-.5;
+  ivec2 p = ivec2(floor(q));
+  vec2 f = fract(q);
+  vec3 sum = vec3(.0);
+  float weight = .0;
+  for (int j=0; j<4; ++j) {
+    ivec2 offset = ivec2(j&1,j>>1);
+    vec4 b = texelFetch(uRays,clamp(p+offset,ivec2(0),size-1),0);
+    vec2 xy = mix(1.-f,f,vec2(offset));
+    float w = (.19+.81*xy.x*xy.y)*exp2(-4.4*abs(d-b.a));
+    sum += b.rgb*w;
+    weight += w;
+  }
+  return sum / max(.031,weight);
 }
 void main() {
   vec3 c = texture(uScene, vUv).rgb;
@@ -1545,11 +1987,14 @@ void main() {
     c *= mix(1.0, texture(uAO, vUv).r, uAOAmt * mix(1.0, 1.0 - smoothstep(0.45, 1.1, lum), uNight));
   }
   c += texture(uBloom, vUv).rgb * uBloomAmt;
-  if (uRayAmt > 0.0) c += uSunCol * texture(uRays, vUv).r * uRayAmt;       // 建物のすき間からさす光の筋
-  if (uFlare > 0.0) c += lensFlare(vUv);                                    // レンズに入った太陽の光（フレア）
+  if (uRayAmt > 0.0) c += uSunCol * texture(uRays, vUv).r * uRayAmt;
+  if (uBeams) c += scattering(vUv);
+  if (uFlare > 0.0) c += lensFlare(vUv);
   float l = dot(c, vec3(0.3, 0.55, 0.15));
   c = mix(vec3(l), c, 1.0 + 0.06 * uNight);                 // 夜は色をわずかに濃く
-  if (uShade >= 4) c = film(mix(vec3(dot(c, vec3(0.3, 0.55, 0.15))), c, 1.06)); else c = shoulder(c);
+  if (uSapporo) c = skyFilm(c);
+  else if (uShade >= 4) c = film(mix(vec3(dot(c, vec3(0.3, 0.55, 0.15))), c, 1.06));
+  else c = shoulder(c);
   vec2 q = vUv - 0.5;
   c *= 1.0 - dot(q, q) * 0.22;
   c += (hash(gl_FragCoord.xy) - 0.5) / 255.0;
@@ -1636,8 +2081,7 @@ void main() {
 
 # ======================================================================= 天気
 # 濡れた地面の水たまりと、雨粒の波紋（本体と、映り込みの仕上げの両方で同じ式を使う）
-WET_GLSL = """
-float wHash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+WET_GLSL = precipitation.DROPS + """
 float wNoise(vec2 p) {
   vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
   return mix(mix(wHash(i), wHash(i + vec2(1, 0)), f.x), mix(wHash(i + vec2(0, 1)), wHash(i + vec2(1, 1)), f.x), f.y);
@@ -1654,8 +2098,34 @@ vec2 rainRipple(vec2 p, float t) {
     float ph = fract(t * (0.9 + 0.6 * h) + h * 7.0);            // 0 → 1 で 1 つの波紋
     vec2 d = q - c - (0.25 + 0.5 * vec2(wHash(c + 1.1), wHash(c + 2.3)));
     float r = length(d);
-    float ring = sin((r - ph * 0.42) * 46.0) * smoothstep(0.07, 0.0, abs(r - ph * 0.42)) * (1.0 - ph);
+    float ring = sin((r - ph * 0.42) * 46.0) * (1.-smoothstep(0.0, 0.07, abs(r - ph * 0.42))) * (1.0 - ph);
     acc += (r > 1e-4 ? d / r : vec2(0.0)) * ring;
+  }
+  return acc;
+}
+// 水面では、一滴がつくる複数の輪を時間とともに広げる。
+// 波が見分けられないほど遠いときや浅い角度では、ぎらつく前に弱める。
+vec2 rainWaves(vec2 p, float t, float pixel) {
+  if (pixel >= .073) return vec2(.0);
+  vec2 acc = vec2(.0);
+  for (int k=0; k<2; ++k) {
+    float freq = rainFreq(k);
+    vec2 q = p*freq + float(k)*17.3;
+    vec2 cell = floor(q);
+    float rate;
+    float time = rainPhase(cell,t,rate);
+    float phase = fract(time);
+    vec2 d = fract(q) - rainImpact(cell,floor(time));
+    float r = length(d);
+    float lead = r - (.38*phase+.017);
+    float x = lead*(1.-.36*phase);
+    float front = sin(58.*x) * exp2(-775.*x*x);
+    float trail = sin(75.*x-.25)*exp2(-310.*(x+.082)*(x+.082));
+    float cut = (1.-smoothstep(.282,.324,r))*smoothstep(.0,.028,r);
+    float env = smoothstep(.0,.046,phase)*(1.-phase)*(1.-phase*.37);
+    float aa = 1.-smoothstep(.018,.15,pixel*freq);
+    float ring = (front+.43*trail)*cut*env*aa;
+    acc += d*(ring/max(r,.001));
   }
   return acc;
 }
@@ -1697,12 +2167,13 @@ float cloudShade(vec3 p) {
 }
 """
 mainFS = mainFS.replace("//@SKY", SKY_GLSL).replace("//@LIGHT", LIGHT_GLSL)
+mainFS = mainFS.replace("//@CITY_MATERIALS", sapporo_shaders.MATERIALS)
 skyFS = skyFS.replace("//@SKY", SKY_GLSL)
 mainFS = mainFS.replace("//@WET", WET_GLSL)
 
 # 映り込み: 画面に写っているものを、面を鏡にして写し取る（画面内の奥行きをたどる）。
 # 本体が α に書いた「映す強さ」のある画素だけ計算する。α = 強さ ＋ 2 × 種類（0 = 濡れた地面, 1 = ガラス・車, 2 = 水面）。
-# 画面の外にあるものは写らないので、空の色（ガラスは街並みの影絵）で補う
+# 札幌の「リアル」以上では光線を実際の街並みにも当て、仕上げ用に反射光と面種別を出力する。
 wetFS = """#version 330 core
 in vec2 vUv;
 uniform sampler2D uScene, uDepth, uNorm;
@@ -1711,13 +2182,16 @@ uniform vec3 uCam, uHorizon, uZenith, uSunDir, uSunCol;
 uniform vec2 uNF;
 uniform float uTime, uNight, uRain, uOvercast;
 uniform int uSteps, uShade;
+uniform bool uSapporo;
 out vec4 o;
-""" + WET_GLSL + SKY_GLSL + """
+""" + WET_GLSL + SKY_GLSL + sky_shaders.SKY + """
 float lin(float d) { return 2.0 * uNF.x * uNF.y / (uNF.y + uNF.x - (2.0 * d - 1.0) * (uNF.y - uNF.x)); }
 vec3 skyAt(vec3 d) {
+  if (uSapporo) return radiance(d, true);
   vec3 c = uShade >= 3 ? skyReal(d) : mix(uHorizon, uZenith, pow(clamp(d.y, 0.0, 1.0), 0.55));
   return c + vec3(0.11, 0.065, 0.035) * uNight * exp(-max(d.y, 0.0) * 9.0);
 }
+""" + sapporo_shaders.REFLECTIONS + water_shaders.MIRROR + """
 // 画面に写っていない向きの映り込み（ガラス・車）: 空と、向かいの街並みの影絵
 vec3 envWall(vec3 R) {
   float az = atan(R.z, R.x) * 7.0;
@@ -1729,17 +2203,29 @@ void main() {
   vec4 sc = textureLod(uScene, vUv, 0.0);
   float k = sc.a;
   int ty = 0;
-  if (k > 1.03) {
+  if (!uSapporo && k > 1.03) {
     if (k >= 1.97 && k <= 3.03) { ty = 1; k -= 2.0; }
     else if (k >= 3.97 && k <= 5.03) { ty = 2; k -= 4.0; }
     else k = 0.0;                                              // 種類の違う面の境目（輪郭の画素）
     k = clamp(k, 0.0, 1.0);
   }
-  if (k < 0.004) { o = vec4(sc.rgb, 1.0); return; }
+  if (k < 0.004) { o = uSapporo ? vec4(0.) : vec4(sc.rgb, 1.0); return; }
   float dz = textureLod(uDepth, vUv, 0.0).r;
+  vec4 nr = textureLod(uNorm, vUv, 0.);
+  float roughness = .1;
+  if (uSapporo) {
+    if (dz >= 1. || k <= .0) { o = vec4(.0); return; }
+    nr /= k;
+    ty = clamp(int(nr.w + .01), 0, 2);
+    roughness = clamp((nr.w - float(ty)) * 1.25, .035, 1.);
+  }
   vec4 w = uInvVP * vec4(vUv * 2.0 - 1.0, dz * 2.0 - 1.0, 1.0);
   vec3 P = w.xyz / w.w;
   vec3 V = P - uCam;
+  if (uSapporo) {
+    V = (uViewRay * vec3(vUv * 2. - 1., 1.)) * (uNF.x / (1. - dz * (1. - uNF.x / uNF.y)));
+    P = uCam + V;
+  }
   float dist = length(V);
   V /= dist;
   vec3 N, R;
@@ -1752,8 +2238,17 @@ void main() {
     vec2 g = vec2(wNoise(P.xz * 1.9 + vec2(0.3, 0.0)) - wNoise(P.xz * 1.9 - vec2(0.3, 0.0)),
                   wNoise(P.xz * 1.9 + vec2(0.0, 0.3)) - wNoise(P.xz * 1.9 - vec2(0.0, 0.3))) * 0.05;
     float j1 = wHash(gl_FragCoord.xy + 0.5) - 0.5, j2 = wHash(gl_FragCoord.yx * 1.37 + 9.5) - 0.5;
-    g += (vd * j1 * 0.085 + pd * j2 * 0.02) * rough;
-    if (uRain > 0.0 && dist < 45.0) g += rainRipple(P.xz, uTime) * 0.10 * uRain * pud * (1.0 - dist / 45.0);
+    if (!uSapporo) g += (vd * j1 * 0.085 + pd * j2 * 0.02) * rough;
+    else {
+      float foot = length(uViewRay[1]) * 2. * dist / float(textureSize(uScene,0).y);
+      foot /= max(.045,abs(V.y));
+      g *= (.83-.52*pud)*(1.-.89*smoothstep(.12,.87,foot));
+      vec2 grain = vec2(wNoise(P.xz * 21.), wNoise(P.xz * 24. + 7.)) - .5;
+      g += grain * rough * .046 * (1. - smoothstep(.02,.155,foot));
+      if (uRain>.0 && dist<45.) g += rainWaves(P.xz,uTime,foot)*.082*uRain*pud;
+      roughness = .43-.30*pud;
+    }
+    if (!uSapporo && uRain > 0.0 && dist < 45.0) g += rainRipple(P.xz, uTime) * 0.10 * uRain * pud * (1.0 - dist / 45.0);
     N = normalize(vec3(g.x, 1.0, g.y));
     R = reflect(V, N);
     R.y = max(R.y, 0.015);
@@ -1761,8 +2256,10 @@ void main() {
     lod = rough * 2.6 + pud * 0.4;
   } else if (ty == 2) {
     // 水面: 本体が書き出した波の向き（川は流れに沿って動く）。平らなら、ここでさざ波を付ける
-    vec3 Nb = texture(uNorm, vUv).xyz;
-    if (dot(Nb, Nb) > 0.25 && normalize(Nb).y < 0.9995) {
+    vec3 Nb = nr.xyz;
+    if (uSapporo && dot(Nb,Nb) > .25) {
+      N = normalize(Nb);
+    } else if (dot(Nb, Nb) > 0.25 && normalize(Nb).y < 0.9995) {
       Nb = normalize(Nb);
       N = normalize(vec3(Nb.x * 0.75, Nb.y, Nb.z * 0.75));
     } else {
@@ -1771,23 +2268,30 @@ void main() {
       N = normalize(vec3(dn.x * 0.35, 1.0, dn.y * 0.35));
     }
     R = reflect(V, N);
-    R.y = max(R.y, 0.02);
+    R.y = uSapporo ? .001 + .5*(R.y+sqrt(R.y*R.y+.00032)) : max(R.y, 0.02);
     R = normalize(R);
     lod = 0.8;
   } else {
     // ガラス・車: 面の向きは、本体が書き出したものを使う
-    N = texture(uNorm, vUv).xyz;
-    if (dot(N, N) < 0.25) { o = vec4(sc.rgb, 1.0); return; }
+    N = nr.xyz;
+    if (dot(N, N) < 0.25) { o = uSapporo ? vec4(.0) : vec4(sc.rgb, 1.0); return; }
     N = normalize(N);
     if (dot(N, V) > 0.0) N = -N;
     R = reflect(V, N);
     if (dot(R, N) < 0.03) R = normalize(R + N * (0.03 - dot(R, N)));
-    P += N * (0.06 + dist * 0.004);
-    lod = 0.35;
+    if (!uSapporo) P += N * (0.06 + dist * 0.004);
+    lod = uSapporo ? .12 + roughness * 2.5 : .35;
   }
+  vec4 surface = vec4(.0);
+  if (uSapporo && ty == 2) {
+    surface = waterReflection(P,R,roughness,dist);
+    k *= 1.-.23*smoothstep(110.,410.,dist);
+    if (surface.a >= .999) { o = vec4(surface.rgb*k,2.); return; }
+  }
+  if (uSapporo) P += N * (.035 + min(.14, dist * .0005));
   // 映る向きへ少しずつ進み、画面に写っている物に当たる所を探す
   float t = 0.0, st = max(0.10, dist * 0.022), prev = 0.0;
-  if (ty != 0) t = st * (wHash(gl_FragCoord.xy + 3.7) - 0.5) * 0.9;
+  if (ty != 0 && !uSapporo) t = st * (wHash(gl_FragCoord.xy + 3.7) - 0.5) * 0.9;
   vec2 uv = vUv, hitUv = vec2(-1.0);
   bool inside = true;
   float tHit = 0.0;
@@ -1817,7 +2321,32 @@ void main() {
     }
   }
   vec3 rc;
-  if (ty == 1) {
+  if (uSapporo) {
+    float worldT;
+    float px = length(uViewRay[1]) * 2. / float(textureSize(uScene, 0).y);
+    vec3 env = cityReflection(P, R, dist, roughness, px, worldT);
+    rc = env;
+    if (hitUv.x >= 0.) {
+      // 画面の端、手前の物体の裏、奥行きが飛ぶ境界は地図から求めた像へ連続的に戻す。
+      vec2 border = min(hitUv, 1. - hitUv);
+      float weight = smoothstep(.012, .12, min(border.x, border.y));
+      float ds = lin(textureLod(uDepth, hitUv, 0.).r);
+      float z = (uVP * vec4(P + R * tHit, 1.)).w;
+      weight *= 1. - smoothstep(.05 + .005 * ds, .32 + .03 * ds, abs(z - ds));
+      weight *= smoothstep(.055, .23, tHit);
+      weight *= 1. - smoothstep(.45, 1.8, (tHit - worldT) / (1. + .04 * worldT));
+      vec3 hc = textureLod(uScene, hitUv, lod + min(tHit * .015, 1.35)).rgb;
+      rc = mix(env, min(hc, vec3(5.)), weight);
+    }
+    // つや消しの窓枠や濡れた石は、鏡のような面より広い範囲の光を拾う。
+    vec3 diffuse = mix(uCityAmb, uHorizon, clamp(R.y * .7 + .2, .0, 1.));
+    rc = mix(rc, diffuse, smoothstep(.16, .68, roughness) * .64);
+    if (ty == 1) rc *= vec3(.89, .984, 1.06);
+    if (ty == 2) rc = mix(rc, surface.rgb, surface.a);
+    // 水面には既に反射像のミップマップを使った。路面は負、ガラス・金属は正の反射率。
+    o = ty == 2 ? vec4(rc*k,2.) : vec4(rc, ty == 0 ? -k : k);
+    return;
+  } else if (ty == 1) {
     vec3 env = envWall(R);
     rc = env;
     if (hitUv.x >= 0.0) {
@@ -1881,7 +2410,7 @@ uniform vec3 uCol; uniform float uKind, uAmt;
 out vec4 o;
 void main() {
   float a;
-  if (uKind < 0.5) a = (1.0 - abs(vQ.x - 0.5) * 2.0) * smoothstep(0.0, 0.3, vQ.y) * smoothstep(1.0, 0.55, vQ.y);
+  if (uKind < 0.5) a = (1.0 - abs(vQ.x - 0.5) * 2.0) * smoothstep(0.0, 0.3, vQ.y) * (1.-smoothstep(0.55, 1.0, vQ.y));
   else a = 1.0 - smoothstep(0.45, 1.0, length(vQ - 0.5) * 2.0);
   o = vec4(uCol, a * vA * uAmt);
 }"""

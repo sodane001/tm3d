@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 import sys
 import zlib
@@ -92,6 +93,7 @@ class MeshBuilder:
         self.pos, self.nor, self.col, self.idx = [], [], [], []
         self.uv = [] if uv else None
         self.feat = [] if feat else None
+        self._parts = []
 
     def vert(self, p, n, c, uv=(0, 0), f=0):
         self.pos.append(p)
@@ -108,7 +110,7 @@ class MeshBuilder:
         i = [self.vert(p, n, col, uv, f) for p, uv in zip((a, b, c, d), uvs)]
         self.idx += [i[0], i[1], i[2], i[0], i[2], i[3]]
 
-    def build(self):
+    def _part(self):
         if not self.pos:
             return None
         return Mesh(self.name, self.layer,
@@ -116,6 +118,47 @@ class MeshBuilder:
                     np.array(self.nor, np.float32), np.array(self.col, np.uint8),
                     np.array(self.uv, np.float32) if self.uv is not None else None,
                     np.array(self.feat, np.uint32) if self.feat is not None else None)
+
+    def flush(self, threshold=131072):
+        """独立した物体の境目で、完成した頂点列を圧縮して保持する。次の物体の添字は 0 から。"""
+        if self.pos and len(self.pos) >= threshold:
+            self._parts.append(self._part())
+            self._clear_current()
+
+    def _clear_current(self):
+        self.pos.clear()
+        self.nor.clear()
+        self.col.clear()
+        self.idx.clear()
+        if self.uv is not None:
+            self.uv.clear()
+        if self.feat is not None:
+            self.feat.clear()
+
+    def clear(self):
+        """build 後の配列と作業リストを解放する。既に返した Mesh とは共有していない。"""
+        self._parts.clear()
+        self._clear_current()
+
+    def build(self):
+        last = self._part()
+        if not self._parts:
+            return last
+        parts = self._parts + ([last] if last is not None else [])
+        indices = np.empty(sum(p.indices.size for p in parts), np.uint32)
+        i = offset = 0
+        for p in parts:
+            np.add(p.indices, offset, out=indices[i:i+p.indices.size])
+            offset += len(p.positions)
+            i += p.indices.size
+
+        def join(attr):
+            if getattr(parts[0], attr) is not None:
+                return np.concatenate([getattr(p, attr) for p in parts])
+            return None
+
+        return Mesh(self.name, self.layer, join("positions"), indices, join("normals"),
+                    join("colors"), join("uvs"), join("features"))
 
 
 SURF_MATERIAL, SURF_LIGHT = 1, 2
@@ -195,6 +238,46 @@ class Heightfield:
     heights: np.ndarray  # (ny, nx) float32
 
 
+def _decoded_chunk(typ, flags, payload, crc):
+    if zlib.crc32(payload) & 0xFFFFFFFF != crc:
+        raise ValueError(f"チャンク {typ!r} の CRC が一致しません")
+    return typ,zlib.decompress(payload) if flags & FLAG_ZLIB else payload
+
+
+def _chunks(stream, count, workers):
+    """ファイル順を保ったまま、大きい地図の圧縮ブロックだけを並行して展開する。"""
+    remaining = os.fstat(stream.fileno()).st_size - HEADER_SIZE
+    header = struct.Struct(CHUNK_HDR)
+
+    def read():
+        nonlocal remaining
+        typ,flags,length = header.unpack(stream.read(header.size))
+        remaining -= header.size + length + 4
+        if remaining < 0:
+            raise ValueError(f"チャンク {typ!r} が途中で切れています")
+        payload = stream.read(length)
+        crc, = struct.unpack("<I",stream.read(4))
+        return typ,flags,payload,crc
+
+    if workers <= 1:
+        for _ in range(count):
+            yield _decoded_chunk(*read())
+        return
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    # ファイル全体やすべての展開結果を別途保持しない。MESH・SURF は順序が重要。
+    workers = min(8,workers)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque()
+        for _ in range(count):
+            pending.append(pool.submit(_decoded_chunk,*read()))
+            if len(pending)>=workers*2:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+
+
 @dataclass
 class TM3DFile:
     origin: tuple  # (lat, lon, alt)
@@ -254,59 +337,47 @@ class TM3DFile:
 
     # ---------- 読み込み ----------
     @staticmethod
-    def load(path: str) -> "TM3DFile":
+    def load(path: str, *, workers: int = 1) -> "TM3DFile":
         with open(path, "rb") as f:
-            data = f.read()
-        magic, vmaj, vmin, _flags, lat, lon, alt, count = struct.unpack_from(HEADER_FMT, data, 0)
-        if magic != MAGIC:
-            raise ValueError("TM3D ファイルではありません")
-        if vmaj != VERSION[0]:
-            raise ValueError(f"未対応のバージョン {vmaj}.{vmin}")
-        t = TM3DFile(origin=(lat, lon, alt))
-        off = HEADER_SIZE
-        for _ in range(count):
-            typ, flags, length = struct.unpack_from(CHUNK_HDR, data, off)
-            off += 16
-            payload = data[off:off + length]
-            off += length
-            (crc,) = struct.unpack_from("<I", data, off)
-            off += 4
-            if zlib.crc32(payload) & 0xFFFFFFFF != crc:
-                raise ValueError(f"チャンク {typ!r} の CRC が一致しません")
-            if flags & FLAG_ZLIB:
-                payload = zlib.decompress(payload)
-            if typ == b"META":
-                t.meta = json.loads(payload)
-            elif typ == b"TEXR":
-                tid, fmt, size = struct.unpack_from("<HHI", payload, 0)
-                t.textures[tid] = (fmt, payload[8:8 + size])
-            elif typ == b"GRND":
-                (n,) = struct.unpack_from("<I", payload, 0)
-                for i in range(n):
-                    tid, _, *v = struct.unpack_from("<HH5f", payload, 4 + i * 24)
-                    t.grounds.append(Ground(tid, tuple(v[:4]), v[4]))
-            elif typ == b"MESH":
-                t.meshes.append(Mesh.decode(payload))
-            elif typ == b"SURF":
-                t.surfaces.append(Surface.decode(payload))
-            elif typ == b"HGHT":
-                (n,) = struct.unpack_from("<I", payload, 0)
-                o = 4
-                for _ in range(n):
-                    nx, ny, *bd = struct.unpack_from("<II4f", payload, o)
-                    o += 24
-                    hs = np.frombuffer(payload, "<f4", nx * ny, o).reshape(ny, nx)
-                    o += nx * ny * 4
-                    t.heightfields.append(Heightfield(tuple(bd), hs))
-            elif typ == b"FEAT":
-                t.features = json.loads(payload)
-            elif typ == b"POIS":
-                t.pois = json.loads(payload)
-            elif typ == b"PINS":
-                t.pins = json.loads(payload)
-            elif typ == b"VIEW":
-                v = View.decode(payload)
-                t.views = [w for w in t.views if w.kind != v.kind] + [v]   # 同じ種類はあとのものが有効
+            magic, vmaj, vmin, _flags, lat, lon, alt, count = struct.unpack_from(HEADER_FMT,f.read(HEADER_SIZE))
+            if magic != MAGIC:
+                raise ValueError("TM3D ファイルではありません")
+            if vmaj != VERSION[0]:
+                raise ValueError(f"未対応のバージョン {vmaj}.{vmin}")
+            t = TM3DFile(origin=(lat, lon, alt))
+            for typ,payload in _chunks(f,count,workers):
+                if typ == b"META":
+                    t.meta = json.loads(payload)
+                elif typ == b"TEXR":
+                    tid, fmt, size = struct.unpack_from("<HHI", payload, 0)
+                    t.textures[tid] = (fmt, payload[8:8 + size])
+                elif typ == b"GRND":
+                    (n,) = struct.unpack_from("<I", payload, 0)
+                    for i in range(n):
+                        tid, _, *v = struct.unpack_from("<HH5f", payload, 4 + i * 24)
+                        t.grounds.append(Ground(tid, tuple(v[:4]), v[4]))
+                elif typ == b"MESH":
+                    t.meshes.append(Mesh.decode(payload))
+                elif typ == b"SURF":
+                    t.surfaces.append(Surface.decode(payload))
+                elif typ == b"HGHT":
+                    (n,) = struct.unpack_from("<I", payload, 0)
+                    o = 4
+                    for _ in range(n):
+                        nx, ny, *bd = struct.unpack_from("<II4f", payload, o)
+                        o += 24
+                        hs = np.frombuffer(payload, "<f4", nx * ny, o).reshape(ny, nx)
+                        o += nx * ny * 4
+                        t.heightfields.append(Heightfield(tuple(bd), hs))
+                elif typ == b"FEAT":
+                    t.features = json.loads(payload)
+                elif typ == b"POIS":
+                    t.pois = json.loads(payload)
+                elif typ == b"PINS":
+                    t.pins = json.loads(payload)
+                elif typ == b"VIEW":
+                    v = View.decode(payload)
+                    t.views = [w for w in t.views if w.kind != v.kind] + [v]   # 同じ種類はあとのものが有効
         return t
 
 

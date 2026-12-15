@@ -1,6 +1,6 @@
 # TM3D Viewer ソフトウェア仕様書
 
-対象の版: **3.11**（配布インストーラー `TM3D_Viewer_Setup_3.11.0.exe`）
+対象は **3.12.0** です。配布インストーラーは `TM3D_Viewer_Setup_3.12.0.exe` です。
 
 この文書は、独自形式 `.tm3d` の 3D 地図を作り、表示するソフト一式の仕様をまとめたものです。
 ファイル形式そのものは [TM3D_SPEC.md](TM3D_SPEC.md)、版ごとの変更点と描画の細かな説明は [README.md](../README.md) にあります。
@@ -33,8 +33,8 @@ regions/*.json ──► tools/make_map.py ──► maps/*.tm3d ──► TM3D 
 
 - ソフトの版は `メジャー.マイナー.パッチ`（例 3.10.0）。インストーラーの版は `installer/setup_main.py` の `VERSION`、
   ビューアの「TM3D Viewer について」に出る版は `native/tm3d_app.py` の `VERSION` で決まります。
-- ファイル形式の版（現在 1.1）はソフトの版とは別に数えます（[TM3D_SPEC.md](TM3D_SPEC.md) 5 章）。
-- 現在のソースでは、インストーラーもビューア本体も 3.11.0 です。
+- ファイル形式の版（現在 1.3）はソフトの版とは別に数えます（[TM3D_SPEC.md](TM3D_SPEC.md) 5 章）。
+- 現在のソースでは、インストーラーもビューア本体も 3.12.0 です。
 
 ## 2. 動作環境
 
@@ -44,8 +44,8 @@ regions/*.json ──► tools/make_map.py ──► maps/*.tm3d ──► TM3D 
 |------|------|
 | OS | Windows（64 ビット）。開発・確認は Windows 11 |
 | GPU | **OpenGL 3.3（コアプロファイル）以上**。初期化できないときはエラーを出して地図を開かない |
-| メモリ | 地図ファイル全体を読み込む。札幌の地図（約 391 MB）では、当たり判定だけで約 190 MB を追加で使う |
-| ディスク | サンプル地図（広島）込みで 約 270 MB（ビューア本体 約 170 MB、広島の地図 約 100 MB）。インストーラーは約 177 MB。別に配る札幌の地図は約 515 MB |
+| メモリ | 地図ファイル全体を読み込む。札幌では地形、当たり判定、反射用の空間索引、描画用テクスチャにもメモリを使う |
+| ディスク | サンプル地図の広島が約 99 MB。別に配る札幌の地図は約 509 MB。これに加えてアプリ本体と関連データの容量が必要 |
 | 権限 | 管理者権限は不要（ユーザーごとのインストール） |
 | ネットワーク | 不要（表示中に通信しない） |
 | ブラウザ | 不要（WebView も使わない） |
@@ -83,8 +83,8 @@ regions/*.json ──► tools/make_map.py ──► maps/*.tm3d ──► TM3D 
 ```
 <インストール先>\
   app\TM3D Viewer.exe     専用ビューア本体（と、その実行に必要なファイル）
-  maps\                   サンプル地図（shibuya_scramble.tm3d・sapporo_station.tm3d）。利用者の地図もここに置ける
-  docs\                   仕様書（この文書と TM3D_SPEC.md）
+  maps\                   サンプル地図（hiroshima_peace_park.tm3d）。別配布の札幌の地図もここに置ける
+  docs\                   仕様書と札幌の操作ガイド（SAPPORO_LIGHT.md）
   README.md
   LICENSE-DATA.txt        サンプル地図のデータ出典
   tm3d.ico
@@ -133,7 +133,13 @@ regions/*.json ──► tools/make_map.py ──► maps/*.tm3d ──► TM3D 
 |------------|------|
 | `--shot=出力.png` | 地図を開いて画面を画像に保存し、終了する。保存してある設定には左右されない（グラフィック・描画距離・天気・シェーダー・雪景色は既定値で始まる）。失敗したときはダイアログを出さずに終了する（OpenGL を初期化できない = 終了コード 2、読み込み失敗 = 3） |
 | `--orbit=x,y,z,yaw,pitch,dist` / `--walk=x,z,yaw,pitch` | 視点（描画の座標系。角度はラジアン）。`--shot` のときだけ |
-| `--night` / `--hour=5〜19` | 夜モード（`--shot` のときだけ）/ 昼の時刻 |
+| `--night` / `--hour=5〜19` | 夜モード / 昼の時刻。札幌の「リアル」以上では次の行を参照 |
+| `--scene=sunset`、`--page=sky` | 札幌の 36 の景色から指定し「空と光」を開く。名前は `native/sapporo_scenes.py` の `SCENES` を参照 |
+| `--date=2026-09-24`、`--hour=17:05` | 札幌の日本時間。2000〜2050 年、0〜23 時。時は小数でも指定できる |
+| `--clouds=38`、`--waves=100`、`--stars=100` | 雲の量、波の高さ、星の明るさ。上限は順に 100、200、250（%） |
+| `--lens=5`、`--disks=natural`、`--flare=off` | 望遠（1・2・5・12 倍）、太陽と月の視直径を実際に近づける、フレアを切る |
+| `--guide=on`、`--track=moon`、`--trails=60` | 星の名前と星座線、天体の追尾（`native/star_guide.py` の `TARGETS`）、星の軌跡の分数（0・15・60・120） |
+| `--effect=rainbow`、`--still=on` | 空の演出（none・rainbow・halo・perseid・geminid）。水や雲などを見本と同じ瞬間で止める。on の代わりに描画用の秒数も可 |
 | `--weather=clear\|rain\|snow`、`--snow=on\|off` | 天気、積雪 |
 | `--snowopt=amount:0〜2,road:0〜2,banks:on\|off,walk:…,roof:…,trees:…,ice:…` | 雪景色の設定 |
 | `--shader=1〜5`（または `simple`・`basic`・`standard`・`real`・`photo`） | シェーダー |
@@ -142,7 +148,7 @@ regions/*.json ──► tools/make_map.py ──► maps/*.tm3d ──► TM3D 
 | `--collide=on\|off`、`--sway=on\|off` | 当たり判定、木の揺れ |
 | `--mini=on\|off\|north\|head` | ミニマップ |
 | `--theme=dark\|light` | 配色 |
-| `--page=layers\|pins\|display\|about\|none`、`--scroll=0〜1`、`--info`、`--helpcard`、`--menu` | 開くパネルなど（`--shot` のときだけ） |
+| `--page=layers\|pins\|display\|sky\|about\|none`、`--scroll=0〜1`、`--info`、`--helpcard`、`--menu` | 開くパネル。`--scroll` 以降の操作は `--shot` のときだけ |
 | `--bench` | 1 コマの描画時間を測る（`--shot` のときだけ） |
 
 環境変数: `TM3D_NO_COMPRESS=1`（写真を GPU 用に圧縮しない）、`TM3D_NO_AO=1`（隅の陰を使わない）。
@@ -155,7 +161,7 @@ regions/*.json ──► tools/make_map.py ──► maps/*.tm3d ──► TM3D 
 |------|------|
 | **はじめの画面** | 地図を開いていないときに出る。`maps` フォルダーの地図と、最近開いた地図（8 件まで）を札で並べる。札には地図の名前・説明・大きさが出る |
 | **上のバー** | メニュー（≡）、地図の名前（押すと地図の切り替え）、検索、俯瞰 / 歩行の切り替え、画像で保存、全画面 |
-| **左のアイコンの列** | レイヤー / ピン / 表示の設定 / この地図について。押すとパネルが開き、もう一度押すと閉じる。下に配色の切り替えと操作方法 |
+| **左のアイコンの列** | レイヤー / ピン / 表示の設定 / 空と光（札幌） / この地図について。押すとパネルが開き、もう一度押すと閉じる。下に配色の切り替えと操作方法 |
 | **地図** | 3D の表示。地名・建物名・ピンのラベルを重ねて描く |
 | **地図の上のカード** | 下: 時刻のスライダーと夜モード。右下: 方位（押すと北が上）・拡大・縮小・初期位置。右上: ミニマップ、建物の情報。左下: 緯度経度と距離。右下: 出典 |
 | **歩行中のメニュー** | 歩行中に Esc で開く（6.3 節） |
@@ -251,6 +257,12 @@ regions/*.json ──► tools/make_map.py ──► maps/*.tm3d ──► TM3D 
 「すべて表示する」で元に戻ります。
 
 ### 7.3 時刻・夜モード
+
+札幌の「リアル」「写実」では [空と光](SAPPORO_LIGHT.md) が使えます。日本時間の 0:00〜23:59 を 1 分刻みで選べます。太陽の高度に合わせて明るさと街の点灯が連続的に変わります。「光と時計」から、街の時計を指定した時刻に合わせるか選べます。推定した遠景は当たり判定・地物選択の対象外です。
+
+「札幌の金環日食」（`--scene=annular`）と「皆既月食」（`--scene=bloodmoon`）では、太陽または月の追尾を開始します。各日付に表示される再生ボタンとバーで、食の前後を 480 段階で見られます。通常の 24 時間再生、時刻の指定、ほかの景色への切り替えで食の再生は終了します。
+
+ほかの地図または「標準」以下では従来の設定が使われます。
 
 - 時刻のスライダー: 5:00〜19:00、15 分刻み（はじめ 14:00）。太陽の向きと影が変わります。
 - 夜モード: 街灯・窓・看板に明かりが灯ります。夜モードの間は時刻のスライダーは使えません。
@@ -378,7 +390,7 @@ regions/*.json ──► tools/make_map.py ──► maps/*.tm3d ──► TM3D 
 | 名前 | 値 | はじめ | 内容 |
 |------|----|--------|------|
 | `theme` | `dark` / `light` | `dark` | 配色 |
-| `page` | `layers` / `pins` / `display` / `about` / 空 | `layers` | 開いているパネル（空 = 閉じている） |
+| `page` | `layers` / `pins` / `display` / `sky` / `about` / 空 | `layers` | 開いているパネル（空 = 閉じている） |
 | `recent` | JSON の配列（パス） | `[]` | 最近開いた地図（8 件まで） |
 | `bldgLabels` | `1` / `0` | `1` | 建物の名前の表示 |
 | `minimap` | `1` / `0` | `1` | ミニマップの表示 |
@@ -449,6 +461,9 @@ python tools/make_map.py regions/shibuya_scramble.json
 | `plateau_tran_mvt` | | URL（`{z}/{x}/{y}.mvt`） | PLATEAU の道路 LOD1。車道の幅と歩道を測量データに合わせる |
 | `plateau_luse_mvt` | | URL（`{z}/{x}/{y}.mvt`） | PLATEAU の土地利用。青空駐車場などを地面に反映する |
 | `facade_model` | | 真偽（false） | 建物の写真テクスチャを貼らず、壁の色と窓割りのモデルにする |
+| `water_flow` | | 配列 | 川の下流のおおよその向き。東・北の順 |
+| `water_flow_min_run_m` | | 数値（0） | 連結水域を川の候補とする最小の広がり（m） |
+| `water_shore` | | 真偽（false） | 水際までの符号付き距離を水流と一緒に格納する |
 | `sapporo_detail` | | 真偽（false） | 札幌駅の原点と 2020 年度の建物データ専用。`facade_model` と `landmarks` の処理後に外壁の細部、屋上設備、庁舎前の園路を追加する |
 | `landmarks` | | 文字列の配列 | 手作りのモデルに置き換える建物（`sapporo_station`・`sapporo_heritage`） |
 | `light_up` | | 配列 | ライトアップする建物。各項目は `osm_name`（OSM の名前）、`color`（RGB。既定 `[255,150,60]`）、`clock`（電光時計。既定 false）、`model`（`tv_tower` で立体モデルに置き換え） |
@@ -461,7 +476,7 @@ python tools/make_map.py regions/shibuya_scramble.json
 ### 9.3 形式ライブラリ
 
 ```powershell
-python tools/tm3d.py info maps/shibuya_scramble.tm3d
+python tools/tm3d.py info maps/sapporo_station.tm3d
 ```
 
 ファイルの大きさ・名前・原点・範囲・テクスチャ・メッシュ（レイヤー・頂点数・三角形数）・標高格子・地物数・POI 数・ピン・出典を表示します。
@@ -502,6 +517,8 @@ python installer/build.py
 3. ビューア・`docs/`・サンプル地図・`README.md`・アイコン・`uninstall.exe`・`LICENSE-DATA.txt` を `payload.zip` にまとめる。
 4. `payload.zip` を内蔵したセットアップ（1 ファイル）を `dist/v<版>/TM3D_Viewer_Setup_<版>.exe` に出力する。
 
+`--portable` を付けると展開済みの実行ファイルと札幌用の起動ファイルも作ります。展開版はインストール版と同じ設定とピンの保存場所を使います。
+
 版は `installer/setup_main.py` の `VERSION` です。作業用のファイルは `build/installer/` に出ます。
 インストーラーは版ごとに `dist/v<版>/`、その版の画面の画像は `screenshots/v<版>/` に残します。
 
@@ -509,8 +526,8 @@ python installer/build.py
 
 | パス | 内容 |
 |------|------|
-| `docs/` | 仕様書（`TM3D_SPEC.md` = ファイル形式、`SOFTWARE_SPEC.md` = この文書） |
-| `maps/` | 生成済みの地図（`shibuya_scramble.tm3d`・`sapporo_station.tm3d`） |
+| `docs/` | 仕様書（`TM3D_SPEC.md` = ファイル形式、`SOFTWARE_SPEC.md` = この文書、`SAPPORO_LIGHT.md` = 札幌の操作ガイド） |
+| `maps/` | 生成済みの地図（`hiroshima_peace_park.tm3d`・`sapporo_station.tm3d`） |
 | `native/` | 専用ビューア。`tm3d_app.py` 画面、`ui.py` 配色・部品、`renderer.py` 描画、`shaders.py` シェーダー、`bc1.py` 写真の圧縮、`collide.py` 当たり判定 |
 | `tools/` | 地図作成ツール。`make_map.py` 本体、`tm3d.py` 形式ライブラリ、ほか建物・地面・街路・木・看板・地形などの生成 |
 | `regions/` | 地域定義 |
@@ -545,5 +562,7 @@ python installer/build.py
 | 3.5 〜 3.7 | ジャンプと地面の細部、グラフィックの設定、描画距離 |
 | 3.8 〜 3.9 | 天気、シェーダー 5 段階、雪景色の設定 |
 | 3.10.0 | 歩行モードの当たり判定。木・信号機・街灯・噴水の作り直し |
+| 3.11.0 | 材質・照明とチュートリアルの更新、同梱地図を広島に変更 |
+| 3.12.0 | 札幌の空と光、反射、川と池、季節、風景ツアー、撮影 |
 
 くわしくは README の「バージョン」の表を参照してください。

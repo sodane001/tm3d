@@ -1,10 +1,13 @@
-"""写真テクスチャの S3TC（DXT1 / BC1）圧縮を numpy だけで行う。
+"""写真テクスチャの S3TC（DXT1 / BC1）圧縮。
 
 ドライバに圧縮を任せると画面の描画スレッドが数十秒止まるため、読み込みスレッド側で
 先に圧縮しておき、GPU へは圧縮済みのデータをそのまま渡す（VRAM は無圧縮の 1/8）。
-方式は各 4×4 画素ブロックの色の範囲（最小～最大）を両端にする単純なもの。
+標準の NumPy 版は各 4×4 画素ブロックの範囲を使う。札幌では x64 の補助 DLL があれば
+色の相関と最小二乗法の候補も比較し、誤差が減る場合だけそちらを採用する。
 """
 import ctypes
+from functools import lru_cache
+from pathlib import Path
 import sys
 
 import numpy as np
@@ -52,26 +55,53 @@ def _encode_rows(a):
     return out.tobytes()
 
 
-def _encode_level(a, pool):
+@lru_cache(maxsize=1)
+def _accelerator():
+    if sys.platform!="win32" or ctypes.sizeof(ctypes.c_void_p)!=8:
+        return None
+    try:
+        dll = ctypes.CDLL(str(Path(__file__).resolve().with_name("texture_bc1.dll")))
+        fn = dll.tm3d_bc1_v1
+        fn.argtypes = [ctypes.c_void_p,ctypes.c_int,ctypes.c_int,ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        return fn
+    except (OSError,AttributeError):
+        return None
+
+
+def _encode_detail(a):
+    fn = _accelerator()
+    if fn is not None and a.ndim==3 and a.shape[2]==3 and a.dtype==np.uint8:
+        h,w = a.shape[:2]
+        if 4<=w<=65536 and 4<=h<=65536 and not (w%4 or h%4):
+            src = np.ascontiguousarray(a)
+            result = np.empty((h//4,w//4,8),np.uint8)
+            if fn(src.ctypes.data,w,h,result.ctypes.data):
+                return result.tobytes()
+    return _encode_rows(a)
+
+
+def _encode_level(a, pool, encode=_encode_rows):
     h, w = a.shape[:2]
     ph, pw = (-h) % 4, (-w) % 4
     if ph or pw:
         a = np.pad(a, ((0, ph), (0, pw), (0, 0)), mode="edge")
     parts = [a[y:y + ROWS] for y in range(0, a.shape[0], ROWS)]
     if pool is None or len(parts) == 1:
-        return b"".join(_encode_rows(p) for p in parts)
-    return b"".join(pool.map(_encode_rows, parts))
+        return b"".join(encode(p) for p in parts)
+    return b"".join(pool.map(encode, parts))
 
 
-def encode_mipchain(size, data, pool=None):
+def encode_mipchain(size, data, pool=None, *, detail=False):
     """RGB 画像 → [(幅, 高さ, DXT1 バイト列), …]（最大から 1×1 まで）"""
+    encode = _encode_detail if detail and _accelerator() is not None else _encode_rows
     w, h = size
     im = Image.frombuffer("RGB", (w, h), data, "raw", "RGB", 0, 1)
     levels = []
     while True:
         a = np.frombuffer(im.tobytes(), np.uint8).reshape(im.size[1], im.size[0], 3) if levels else \
             np.frombuffer(data, np.uint8).reshape(h, w, 3)
-        levels.append((im.size[0], im.size[1], _encode_level(a, pool)))
+        levels.append((im.size[0], im.size[1], _encode_level(a, pool, encode)))
         if im.size[0] == 1 and im.size[1] == 1:
             break
         im = im.resize((max(1, im.size[0] // 2), max(1, im.size[1] // 2)), Image.BOX)

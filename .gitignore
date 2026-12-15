@@ -1,11 +1,15 @@
-# 生成済みの地図・ビルド結果・キャッシュは入れない
+# ソースコードだけを置く。地図・ビルド結果・取得データ・生成データは入れない
 *.tm3d
 maps/
 build/
 dist/
 data/
+native/data/
+screenshots/
+promo/
 vrchat/
 *.exe
+*.dll
 __pycache__/
 *.pyc
 .claude/

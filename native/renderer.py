@@ -22,9 +22,27 @@ Image.MAX_IMAGE_PIXELS = None   # 広い範囲の航空写真は 1 億画素を�
 
 import moderngl
 
+import aerial_light
+import atmosphere
 import bc1
+import bridges
+import celestial
 import collide
+import foliage
+import fountains
+import meadow
+import reflection_grid
+import seasons
+import sapporo_shaders
+import precipitation
+import night_lights
 import shaders
+import shadow_detail
+import sky_shaders
+import star_guide
+import vehicles
+import water
+import wavefield
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 from tm3d import TM3DFile  # noqa: E402
@@ -43,6 +61,56 @@ DRAW_CELL = 160.0         # 描画距離で切り分ける区画の大きさ（m
 DRAW_SLACK = 24.0         # 区画の選び直しを省くための余裕（m）… これだけ動くまでは前の結果を使う
 DRAW_STEPS = (200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 0)    # 選べる描画距離（m）。0 = 無制限
 DRAW_DEFAULT = 0
+
+# uFeatTex.a は 0 = 情報なし、1 = 通常。札幌の個別モデルは仕上げの種類を兼ねる。
+SAPPORO_FINISH = {
+    "札幌ステラプレイス センター": 2, "札幌ステラプレイス イースト": 2,
+    "札幌駅": 2, "JRタワー": 2, "大丸札幌店": 2, "札幌エスタ": 2,
+    "札幌市時計台": 3, "北海道庁旧本庁舎": 4, "さっぽろテレビ塔": 5, "アピアドーム": 6,
+}
+
+PROP_FINISH = {"噴水の水盤": 1, "ベンチ": 2, bridges.NAME: 3}
+
+
+def sky_option(meta, key):
+    """META の "sky"（省略可）: true/false、または {"enabled": …, "reflection": …}。省略した項目は true"""
+    sky = meta.get("sky", True)
+    if isinstance(sky, dict):
+        return bool(sky.get(key, True))
+    return bool(sky)
+
+
+def sky_enabled(meta, origin):
+    """地図の原点（緯度・経度）が分かれば、その場所の太陽・月・星で「空と光」を描く"""
+    if not origin or len(origin) < 2:
+        return False
+    lat, lon = float(origin[0]), float(origin[1])
+    if (lat == 0. and lon == 0.) or not (-90. <= lat <= 90. and -180. <= lon <= 180.):
+        return False
+    return sky_option(meta, "enabled")
+
+
+def bench_uv(positions):
+    """streets.bench の 4 個の箱ごとに木目の向きを合わせる。脚は木以外の印を付ける。"""
+    if len(positions) % 80 or len(positions) == 0:
+        return None
+    blocks = positions.reshape(-1,80,3)
+    seat = blocks[:,40:60]
+    back = blocks[:,60:80]
+    axis = seat[:,1,[0,2]] - seat[:,0,[0,2]]
+    width = np.linalg.norm(axis, axis=1)
+    if (abs(width-1.70) > .01).any():
+        return None
+    axis /= width[:,None]
+    depth = np.stack((axis[:,1],-axis[:,0]),axis=1)
+    origin = seat[:,0,[0,2]]
+    uv = np.full((len(blocks),80,2),-1.,"f4")
+    uv[:,40:,0] = np.einsum("ijk,ik->ij",blocks[:,40:,:][:,:,[0,2]]-origin[:,None,:],axis)
+    uv[:,40:60,1] = np.einsum("ijk,ik->ij",seat[:,:,[0,2]]-origin[:,None,:],depth)/.1125
+    # 背板の上端も地形に沿って傾く。板の両端にある上の点に合わせる。
+    ztop = np.where(uv[:,60:,0] < .85, back[:,0:1,1],back[:,1:2,1])
+    uv[:,60:,1] = 5.+(ztop-back[:,:,1])/.12
+    return uv.reshape(-1,2)
 
 
 # ======================================================================= 行列（行優先 numpy、GPU へは転置して送る）
@@ -287,16 +355,23 @@ def prepare(path, progress=lambda msg: None, compress=False):
     compress=True なら大きな写真を先に S3TC へ圧縮しておく（GPU が対応しているときだけ渡すこと）。"""
     t0 = time.time()
     progress("ファイルを読み込み中…")
-    tm = TM3DFile.load(path)
+    # 大きい地図では MESH・SURF の展開時間が長い。順番は維持して並行処理する。
+    workers = min(6,os.cpu_count() or 1) if os.path.getsize(path)>256*1024*1024 else 1
+    tm = TM3DFile.load(path,workers=workers)
     P = Prepared()
     P.path, P.tm = path, tm
     P.name = os.path.basename(path)
     P.meta = tm.meta or {}
     P.origin = tm.origin
+    P.sapporo = "sapporo_detail" in P.meta
+    P.sky = sky_enabled(P.meta, P.origin) or P.sapporo
+    P.cars = None
     # テクスチャの展開（並列）
     nm = P.meta.get("night") or {}
     rgba_ids = {nm.get("lightmap")} if nm else set()
-    mat_id = (P.meta.get("style") or {}).get("ground_mat")      # 地面の材質の番号（補間も圧縮もしない）
+    st = P.meta.get("style") or {}
+    mat_id = st.get("ground_mat")      # 地面の材質の番号（補間も圧縮もしない）
+    shore_id = st.get("water_shore")
 
     ncpu = os.cpu_count() or 4
     pool2 = ThreadPoolExecutor(max_workers=max(2, min(16, ncpu - 2)))    # 圧縮用（画像を帯に分けて並列に）
@@ -306,7 +381,7 @@ def prepare(path, progress=lambda msg: None, compress=False):
     def decode(item):
         tid, (fmt, data) = item
         im = Image.open(io.BytesIO(data))
-        if tid == mat_id:
+        if tid == mat_id or tid == shore_id:
             return tid, (im.size, 1, im.convert("L").tobytes(), None)
         mode = "RGBA" if (fmt == 2 and (tid in rgba_ids or im.mode in ("RGBA", "LA"))) else "RGB"
         size = im.size
@@ -318,16 +393,23 @@ def prepare(path, progress=lambda msg: None, compress=False):
             raw = im.tobytes()
             del im
             if compress and mode == "RGB" and tid not in rgba_ids:
-                return tid, (size, 3, None, bc1.encode_mipchain(size, raw, pool2))
+                return tid, (size, 3, None, bc1.encode_mipchain(size, raw, pool2, detail=P.sapporo))
             return tid, (size, len(mode), raw, None)
 
     P.textures = {}
     items = list(tm.textures.items())
     with ThreadPoolExecutor(max_workers=min(8, ncpu)) as ex:
+        # 画像の展開と並行する。元の地図・描画順・当たり判定の配列は書き換えない。
+        reflect = P.sapporo or (P.sky and sky_option(P.meta, "reflection"))
+        reflect_job = ex.submit(reflection_grid.prepare, tm) if reflect else None
         for k, (tid, img) in enumerate(ex.map(decode, items), 1):
             P.textures[tid] = img
             progress(f"テクスチャ展開中 {k}/{len(items)}")
     pool2.shutdown()
+    try:
+        P.reflection = reflect_job.result() if reflect_job else None
+    except MemoryError:
+        P.reflection = None
     # メッシュ
     progress("形状を準備中…")
     P.meshes = []
@@ -338,6 +420,13 @@ def prepare(path, progress=lambda msg: None, compress=False):
     pool3 = ThreadPoolExecutor(max_workers=max(2, min(8, ncpu)))      # 区画ごとの並べ替え（大きなメッシュを並列に）
     bank_job, cross_pos = None, []
     P.heightfields = [(hf.bounds, np.asarray(hf.heights, "f4")) for hf in tm.heightfields]
+    water_planes = []
+    P.fountains = []
+    P.bridge_lamps = None
+    P.trees = None
+    P.footings = None
+    tree_job = None
+    adjusted_bank = None
     cground, cjobs, t1 = collide.ground_fn(P.heightfields), [], time.time()     # 歩行モードの当たり判定（並行して作る）
     surf = {sf.mesh: sf for sf in getattr(tm, "surfaces", [])}       # 頂点ごとの材質と焼き込んだ光（v1.2）
     P.surf_count = 0
@@ -353,6 +442,26 @@ def prepare(path, progress=lambda msg: None, compress=False):
              "uv": np.ascontiguousarray(m.uvs, "f4") if m.uvs is not None else None,
              "feat": m.features.astype("f4") if m.features is not None else None,
              "feat_u": m.features, "idx": np.ascontiguousarray(m.indices, "u4")}
+        levels = None
+        if P.sapporo and m.layer == 7:
+            levels = water.level_terrain(pos, d["nor"], P.heightfields, P.textures.get(mat_id),
+                                         st.get("ground_bounds"),P.textures.get(shore_id))
+            if levels is not None and len(levels[0]):
+                water_planes.append(levels[0])
+                adjusted_bank = levels[2]
+                cground = collide.ground_fn(P.heightfields)
+        elif adjusted_bank is not None:
+            adjusted_bank.move(d)
+        if P.sapporo and m.layer == 4:
+            basins = water.basins(pos, d["col"])
+            sources = fountains.emitters(basins, pos, d["col"])
+            P.fountains.extend(sources)
+            if sources:
+                water_planes.append(np.asarray([source[0] for source in sources]))
+            else:
+                water_planes.append(basins)
+        if P.sapporo and m.name == "ベンチ" and d["uv"] is None:
+            d["uv"] = bench_uv(pos)
         sf = surf.get(mi)
         d["smat"] = d["slit"] = None
         if sf is not None and len(pos):
@@ -361,6 +470,19 @@ def prepare(path, progress=lambda msg: None, compress=False):
             if sf.light is not None and len(sf.light) == len(pos):
                 d["slit"] = np.ascontiguousarray(sf.light)
             P.surf_count += int(d["smat"] is not None or d["slit"] is not None)
+        if P.sapporo and m.layer == 5:
+            tree_job = pool3.submit(foliage.crowns, d)
+        if P.sapporo and m.layer == 9 and m.name == vehicles.NAME and P.cars is None:
+            P.cars = vehicles.identify(d)
+            d["fleet"] = P.cars is not None
+        if levels is not None:
+            water.refine_shore(d, levels[1], P.textures.get(shore_id), P.meta["style"]["ground_bounds"])
+            if st.get("water_flow") in P.textures and shore_id in P.textures:
+                d["pond_mask"] = levels[1]
+            pos = d["pos"]
+        extra = None
+        if P.sapporo and m.name == "高架橋":
+            extra, P.bridge_lamps = bridges.details(d,P.textures.get(mat_id),st.get("ground_bounds"),cground)
         if len(pos):
             if m.layer == 7:
                 terrain_extent = max(terrain_extent, float(np.abs(pos[:, [0, 2]]).max()))
@@ -377,11 +499,15 @@ def prepare(path, progress=lambda msg: None, compress=False):
         else:
             d["chunks"], d["bmin"], d["bmax"] = [], np.zeros(3), np.zeros(3)
         P.meshes.append(d)
+        if extra is not None:
+            P.footings = extra.get("footings")
+            extra["job"] = pool3.submit(sort_cells,extra["pos"],extra["idx"])
+            P.meshes.append(extra)
+    P.water_planes = np.vstack(water_planes) if water_planes else None
     P.banks = None
     if bank_job is not None:
         try:
             (mw, mh), _n, raw, _c = P.textures[mat_id]
-            st = P.meta.get("style") or {}
             mat = np.frombuffer(raw, np.uint8).reshape(mh, mw)
             bank_job = pool3.submit(build_banks, *bank_job, mat, tuple(float(v) for v in st.get("ground_bounds") or (0, 0, 1, 1)),
                                     np.concatenate(cross_pos) if cross_pos else None)
@@ -408,6 +534,13 @@ def prepare(path, progress=lambda msg: None, compress=False):
     except Exception:  # noqa: BLE001  （当たり判定が作れなくても、地図は開く）
         P.coll = None
     pool3.shutdown()
+    if tree_job is not None:
+        P.trees = tree_job.result()
+    if P.reflection is not None:
+        try:
+            P.reflection = reflection_grid.pack(P.reflection, P.trees, P.cars)
+        except MemoryError:
+            P.reflection = None
     # 不透明 → 地表に重ねるもの の順
     P.meshes.sort(key=lambda d: d["layer"] in OVERLAY)
     P.has_terrain = any(d["layer"] == 7 for d in P.meshes)
@@ -424,6 +557,9 @@ def prepare(path, progress=lambda msg: None, compress=False):
     if g:
         a = np.asarray(g, "f4").reshape(-1, 8)
         P.glow = np.ascontiguousarray(np.column_stack([a[:, 0], a[:, 2], -a[:, 1], a[:, 3:6] / 255, a[:, 6:8]]), "f4")
+        if adjusted_bank is not None:
+            P.glow[:,1] += adjusted_bank.delta(P.glow)
+        vehicles.align_glow(P.cars,P.glow)
     else:
         P.glow = None
     P.features = {f["id"]: f for f in tm.features}
@@ -437,7 +573,8 @@ def prepare(path, progress=lambda msg: None, compress=False):
             h = float(f.get("height") or 0)
         except (TypeError, ValueError):
             h = 0.0
-        ft[fid] = (int(f.get("light") or 0), max(h, float(fmax[fid] - fmin[fid])), float(fmin[fid]), 1.0)
+        finish = SAPPORO_FINISH.get(f.get("name"), 1) if P.sapporo else 1
+        ft[fid] = (int(f.get("light") or 0), max(h, float(fmax[fid] - fmin[fid])), float(fmin[fid]), finish)
     P.feat_tex = ((1024, rows), ft.tobytes())
     # 窓割りの表（1 件 = 3 画素）: 1〜170 は地図が決めた番号、256 + 建物 ID はその建物の窓割り
     nst = 256 + nfeat + 1
@@ -548,6 +685,8 @@ class Renderer:
         self.sky_vao = ctx.vertex_array(self.prog_sky, [])
         self.prog_wet = ctx.program(vertex_shader=shaders.postVS, fragment_shader=shaders.wetFS)        # 濡れた地面の映り込み
         self.wet_vao = ctx.vertex_array(self.prog_wet, [])
+        self.prog_gloss = ctx.program(vertex_shader=shaders.postVS, fragment_shader=sapporo_shaders.GLOSS)
+        self.gloss_vao = ctx.vertex_array(self.prog_gloss, [])
         self.prog_precip = ctx.program(vertex_shader=shaders.precipVS, fragment_shader=shaders.precipFS)   # 雨粒・雪片
         self.precip_vao = ctx.vertex_array(self.prog_precip, [])
         self.quality = QUALITY_DEFAULT
@@ -563,7 +702,9 @@ class Renderer:
         self.prog_ao = ctx.program(vertex_shader=shaders.postVS, fragment_shader=shaders.aoFS)
         self.prog_aoblur = ctx.program(vertex_shader=shaders.postVS, fragment_shader=shaders.aoBlurFS)
         self.prog_rays = ctx.program(vertex_shader=shaders.postVS, fragment_shader=shaders.raysFS)       # 太陽の光の筋
-        self.post_vao = {k: ctx.vertex_array(getattr(self, "prog_" + k), []) for k in ("down", "up", "comp", "ao", "aoblur", "rays")}
+        self.prog_meter = ctx.program(vertex_shader=shaders.postVS, fragment_shader=sky_shaders.METER_FS)
+        self.post_vao = {k: ctx.vertex_array(getattr(self, "prog_" + k), [])
+                         for k in ("down", "up", "comp", "ao", "aoblur", "rays", "meter")}
         self.ao_on = os.environ.get("TM3D_NO_AO") != "1"
         self.targets = None
         self.bloom_on = True
@@ -572,6 +713,7 @@ class Renderer:
         self.no_light.filter = (moderngl.NEAREST, moderngl.NEAREST)
         self.build_pin_geometry()
         self.t0 = time.time()
+        self.tick = .0
         self.map = None
         self.meshes, self.grounds, self.textures, self.clocks = [], [], {}, []
         self.glow = None
@@ -590,7 +732,40 @@ class Renderer:
         # いまの空模様（0〜1。天気を変えると少しずつ移る）: 雲・路面の濡れ・雨脚・降る雪・積雪
         self.wx = {"oc": 0.0, "wet": 0.0, "rain": 0.0, "fall": 0.0, "cover": 0.0}
         self._sun = None
+        self.sapporo = False
+        self.reflection_tex = []
+        self.reflection_grid = (0.0, 0.0, 0.0)
         self.hour = 14.0
+        self.sky_date = celestial.DEFAULT_DATE
+        self.cloudiness = .38
+        self.star_intensity = 1.
+        self.trails = 0
+        self.sky_effect = "none"
+        self.natural_disks = False
+        self.flare_on = True
+        self.tracking = None
+        self._last_aim = None
+        self.star_guide_enabled = False
+        self.guide = self.make_star_labels = None
+        self.fleet = None
+        self.lens = 1
+        self.night_hour = 22.0
+        self.clock_follows_sky = True
+        self.atmosphere = None
+        self.aerial = None
+        self.water = None
+        self.wave_scale = 1.
+        self.fountains = None
+        self.foliage = None
+        self.meadow = None
+        self.lights = None
+        self.precipitation = None
+        self.detail_shadow = None
+        self._winter_shadow = False
+        self._water_draw_cache = None
+        self._sky_key = None
+        self._sky_hour = self._sky_switch = None
+        self._sky_transition = None
         self.night = False
         self.night_t = 0.0
         self.selected = 0
@@ -700,12 +875,59 @@ class Renderer:
         return t
 
     def dispose_map(self):
+        if self.precipitation is not None:
+            self.precipitation.release()
+            self.precipitation = None
+        if getattr(self, "fac_tex", None):
+            self.fac_tex.release()
+            self.fac_tex = None
+        if self.aerial is not None:
+            self.aerial.release()
+            self.aerial = None
+        if self.lights is not None:
+            self.lights.release()
+            self.lights = None
+        if self.meadow is not None:
+            self.meadow.release()
+            self.meadow = None
+        if self.detail_shadow is not None:
+            self.detail_shadow.release()
+            self.detail_shadow = None
+        if self.foliage is not None:
+            self.foliage.release()
+            self.foliage = None
+        if self.fountains is not None:
+            self.fountains.release()
+            self.fountains = None
+        if self.water is not None:
+            self.water.release()
+            self.water = None
+        self._water_draw_cache = None
+        if self.guide is not None:
+            self.guide.release()
+            self.guide = None
+        if self.fleet is not None:
+            self.fleet.release()
+            self.fleet = None
+        if self.atmosphere is not None:
+            self.atmosphere.release()
+            self.atmosphere = None
+        self._sky_key = self._sky_hour = self._sky_switch = self._sky_transition = None
         for m in self.meshes + self.grounds:
+            if m.get("waves"):
+                m["waves"].release()
             m["vao"].release()
+            if "dvao" in m:
+                m["dvao"].release()
             for b in m["bufs"]:
                 b.release()
         for t in self.textures.values():
             t.release()
+        for t in self.reflection_tex:
+            t.release()
+        self.reflection_tex = []
+        self.reflection_grid = (0.0, 0.0, 0.0)
+        self.sapporo = False
         for c in self.clocks:
             c["vao"].release()
             c["tex"].release()
@@ -728,6 +950,13 @@ class Renderer:
     def load(self, P: Prepared):
         ctx = self.ctx
         self.dispose_map()
+        # self.sapporo は「空と光」（実際の太陽・月・星、街の映り込み、レンズフレア）を描くかどうか。
+        # 札幌専用のモデルの作り込みは P.sapporo で分ける
+        self.sapporo = P.sky
+        if P.sapporo:
+            celestial.set_location(*celestial.SAPPORO)
+        elif P.sky:
+            celestial.set_location(*P.origin[:3])
         self.selected = 0
         nm = P.meta.get("night") or {}
         light_id = nm.get("lightmap")
@@ -739,11 +968,12 @@ class Renderer:
         self.mat_id = st.get("ground_mat")
         self.mat_b = tuple(float(v) for v in (st.get("ground_bounds") or (0, 0, 1, 1)))
         self.flow_id = st.get("water_flow")         # 川の流れ（向き・岸からの距離・速さ）。地面の材質と同じ範囲
+        self.shore_id = st.get("water_shore")
         ctx.error    # 以前のエラーを読み捨てる
         t_up = time.time()
         self.tex_bytes = 0
         for tid, img in P.textures.items():
-            self.textures[tid] = self._texture(img, mip=(tid not in (st.get("ground_mat"), st.get("water_flow"))))
+            self.textures[tid] = self._texture(img, mip=(tid not in (self.mat_id, self.flow_id, self.shore_id)))
             if tid == st.get("ground_mat"):
                 self.textures[tid].filter = (moderngl.NEAREST, moderngl.NEAREST)
             self.tex_bytes += img[0][0] * img[0][1] * (0.5 if img[3] is not None else max(img[1], 4)) * 4 / 3
@@ -772,13 +1002,18 @@ class Renderer:
                 attr(d["smat"], "4f1", "aMat")
             if d.get("slit") is not None:
                 attr(d["slit"], "4f1", "aSky")
-            ib = ctx.buffer(d["idx"].tobytes())
+            indices, groups = wavefield.group_surface(d)
+            ib = ctx.buffer(indices.tobytes())
             bufs.append(ib)
             content = [c for c in content if c[2] in self.prog_main]
             vao = ctx.vertex_array(self.prog_main, content, index_buffer=ib, index_element_size=4)
-            dvao = ctx.vertex_array(self.prog_depth, [content[0]], index_buffer=ib, index_element_size=4)
+            casters = [c for c in content if c[2] == "aPos" or (c[2] == "aCol" and d["layer"] == 5)
+                       or (c[2] == "aUv" and d.get("fleet"))]
+            dvao = ctx.vertex_array(self.prog_depth, casters, index_buffer=ib, index_element_size=4)
             self.meshes.append({
                 "name": d["name"], "layer": d["layer"], "vao": vao, "dvao": dvao, "bufs": bufs,
+                "patch": (ib, [c for c in content if c[2] in ("aPos","aCol","aSky")]),
+                "waves": wavefield.Patches(groups) if groups else None,
                 "tex": self.textures.get(d["texture"]) if d["texture"] else None,
                 "has": (float(d["nor"] is not None), float(d["col"] is not None),
                         float(d["uv"] is not None), float(d["feat"] is not None)),
@@ -802,20 +1037,17 @@ class Renderer:
         self.light_b = tuple(nm.get("bounds", (0, 0, 1, 1))) if nm else (0, 0, 1, 1)
         self.light_g = (nm.get("ground_offset", 30), nm.get("ground_scale", 4)) if nm else (30, 4)
         self.no_win = list(nm.get("no_windows") or [])
-        if getattr(self, "feat_tex", None):
-            self.feat_tex.release()
-        (fw, fh_), data = P.feat_tex
-        self.feat_tex = self.ctx.texture((fw, fh_), 4, data, dtype="f4")
-        self.feat_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
-        if getattr(self, "fac_tex", None):
-            self.fac_tex.release()
-        (fw, fh_), data = P.fac_tex
-        self.fac_tex = self.ctx.texture((fw, fh_), 4, data, dtype="f4")
+        # 幅・形式の同じ 2 枚を縦につなぐ。GL 3.3 の 16 枠でも雨よけ用の深度を参照できる。
+        (fw, self.feature_row), data = P.fac_tex
+        (_, rows), features = P.feat_tex
+        self.fac_tex = self.ctx.texture((fw, self.feature_row+rows), 4, data+features, dtype="f4")
         self.fac_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
-        if P.glow is not None:
-            b = ctx.buffer(P.glow.tobytes())
+        if P.glow is not None or P.bridge_lamps is not None:
+            glow = np.concatenate([a for a in (P.glow,P.bridge_lamps) if a is not None])
+            b = ctx.buffer(glow.tobytes())
             vao = ctx.vertex_array(self.prog_glow, [(b, "3f 3f 2f", "aPos", "aCol", "aSB")])
-            self.glow = {"vao": vao, "buf": b, "count": len(P.glow)}
+            self.glow = {"vao": vao, "buf": b, "count": len(P.glow) if P.glow is not None else 0,
+                         "all": len(glow)}
         for mk in nm.get("marks") or []:
             if mk.get("type") == "clock":
                 self.clocks.append(self.make_clock(mk))
@@ -831,6 +1063,54 @@ class Renderer:
         self.shadow_dirty = True
         self.map = P
         self.home()
+
+    def _reflection_uniforms(self, p, sun):
+        """初めて必要になったときにだけ、画面外の反射用の区画表を GPU に送る。"""
+        use = self.sapporo and self.shader >= 3
+        self._set(p, "uSapporo", use)
+        if not use:
+            return
+        self.atmosphere.bind(p)
+        self.water.bind(p)
+        trace = self.quality >= 1
+        if trace and self.map.reflection is not None:
+            grid, refs, faces, bounds = self.map.reflection
+            self.map.reflection = None
+            try:
+                for a in (grid, refs, faces):
+                    h, w, c = a.shape
+                    t = self.ctx.texture((w, h), c, a, dtype="f4")
+                    self.reflection_tex.append(t)
+                    t.filter = (moderngl.NEAREST, moderngl.NEAREST)
+                    t.repeat_x = t.repeat_y = False
+                self.reflection_grid = bounds
+            except (moderngl.Error, MemoryError):
+                for t in self.reflection_tex:
+                    t.release()
+                self.reflection_tex = []
+                self.reflection_grid = (0.0, 0.0, 0.0)
+        self._set(p, "uCityGrid", self.reflection_grid if trace else (0.0, 0.0, 0.0))
+        # 逆投影の平行移動は最後に行う。原点から遠い交差点でも反射の位置が揺れないようにする。
+        self._set(p, "uViewRay", glmat(np.linalg.inv(self.cam["vp"][[0, 1, 3], :3])))
+        self._set(p, "uCityAmb", tuple(map(float, sun["amb"])))
+        self._set(p, "uCityCars", bool(self.layer_visible.get(9,True)))
+        self._set(p, "uCityRow", self.feature_row)
+        self._set(p, "uCityLayers", (int(self.layer_visible.get(1, True)), int(self.layer_visible.get(5, True)),
+                                      int(self.windows_on), int(self.layer_visible.get("ground", True))))
+        self._set(p, "uCitySnow", (self.wx["cover"], float(self.snow_opts["trees"]), float(self.snow_opts["roof"])))
+        self._set(p, "uSeason", seasons.calendar(self))
+        self._set(p, "uCityBounds", self.light_b)
+        self._set(p, "uCityGround", self.light_g)
+        rng = self.draw_range()
+        self._set(p, "uCityRange", (*map(float, rng[0]), float(rng[1])) if rng else (0., 0., 0., 0.))
+        self._set(p, "uCityLightVP", glmat(self.light_vp))
+        self._set(p, "uCityBias", self.shadow_bias if self.shadows_on else -1.0)
+        # sampler2DShadow と sampler2D は同じ単位に置けない。影の単位は常に _post で設定する。
+        for slot, (name, t) in enumerate(zip(("uCells", "uRefs", "uFaces", "uCityFac", "uCityLight"),
+                                              (self.reflection_tex or [self.no_light] * 3) +
+                                              [self.fac_tex, self.light_tex or self.no_light]), 3):
+            t.use(location=slot)
+            self._set(p, name, slot)
 
     # ---------------------------------------------------------------- 地形・視点
     # ---------------------------------------------------------------- 描画距離
@@ -855,6 +1135,9 @@ class Renderer:
         self.cells = {"first": np.concatenate(first).astype(np.int64), "count": np.concatenate(count).astype(np.int64),
                       "min": np.concatenate(mn).astype("f8"), "max": np.concatenate(mx).astype("f8"),
                       "mesh": mesh, "same": mesh[1:] == mesh[:-1]}
+        self.cells["center"] = .5 * (self.cells["min"] + self.cells["max"])
+        self.cells["extent"] = .5 * (self.cells["max"] - self.cells["min"])
+        self.cells["radius"] = np.linalg.norm(self.cells["extent"], axis=1)
 
     def draw_range(self):
         """いま描く範囲 → (中心, 半径, 端をぼかす幅)。描画距離が無制限なら None。
@@ -875,18 +1158,47 @@ class Renderer:
             return True
         return math.dist((enu[0], enu[2], -enu[1]), rng[0]) <= rng[1] - rng[2] * inner
 
-    def _draw_runs(self, rng):
-        """描く範囲にかかる区画 → {メッシュの番号: [(頂点番号のはじめの位置, 個数), …]}。範囲の指定がなければ None（全部描く）。
-        となり合う区画は 1 回の描画にまとめる。少し動いただけなら前の結果を使う"""
+    def _draw_runs(self, rng, cam=None):
+        """範囲・視野にかかる区画。隣り合う区画をまとめ、少し動いただけなら前の結果を使う。"""
         C = self.cells
-        if rng is None or C is None:
+        if C is None or (rng is None and cam is None):
             return None
-        c, R = rng[0], rng[1]
+        c, R = rng[:2] if rng is not None else (np.zeros(3), -1.)
+        eye = planes = None
+        move, turn = 12., .04
+        if cam is not None:
+            # 透視投影の左右と上下の面を、カメラを原点とする単位法線で表す。
+            # 水中から見上げる反転視点のほうも自身の視野で独立に判定する。
+            vp, eye = cam["vp"], np.asarray(cam["eye"], float)
+            planes = np.vstack((vp[3, :3] + vp[:2, :3], vp[3, :3] - vp[:2, :3]))
+            planes /= np.linalg.norm(planes, axis=1, keepdims=True)
         k = self._draw_cache
-        if k is not None and float(np.linalg.norm(c - k[0])) + abs(R - k[1]) <= DRAW_SLACK:
-            return k[2]
-        d = np.maximum(np.maximum(C["min"] - c, c - C["max"]), 0.0)
-        vis = (d * d).sum(1) <= (R + DRAW_SLACK) ** 2
+        if (k is not None and (R < .0) == (k[1] < .0) and (eye is None) == (k[2] is None)
+                and np.linalg.norm(c - k[0]) + abs(R - k[1]) <= DRAW_SLACK
+                and (eye is None or (np.linalg.norm(eye - k[2]) <= move
+                                     and np.linalg.norm(planes - k[3], axis=1).max() <= turn))):
+            return k[4]
+        if rng is None:
+            vis = np.ones(len(C["first"]), bool)
+        else:
+            d = np.maximum(np.maximum(C["min"] - c, c - C["max"]), 0.0)
+            vis = np.einsum("ij,ij->i", d, d) <= (R + DRAW_SLACK) ** 2
+        if eye is not None:
+            idx = np.flatnonzero(vis)
+            offset = C["center"][idx] - eye
+            distance = np.sqrt(np.einsum("ij,ij->i", offset, offset))
+            # 法線の変化による距離の誤差は、箱の最遠点までの距離 × 変化量以下。
+            # 揺れる木・浮動小数の丸め分も外側に余裕をとる。
+            pad = 1. + move + turn * (distance + C["radius"][idx])
+            side = np.einsum("ij,kj->ik", offset, planes)
+            side += np.einsum("ij,kj->ik", C["extent"][idx], np.abs(planes))
+            vis[idx] = np.all(side >= -pad[:, None], axis=1)
+        runs = self._runs(C, vis)
+        self._draw_cache = (c.copy(), R, None if eye is None else eye.copy(), planes, runs)
+        return runs
+
+    @staticmethod
+    def _runs(C, vis):
         start, end = vis.copy(), vis.copy()
         start[1:] &= ~(vis[:-1] & C["same"])
         end[:-1] &= ~(vis[1:] & C["same"])
@@ -894,7 +1206,6 @@ class Renderer:
         first, count, mesh = C["first"], C["count"], C["mesh"]
         for a, b in zip(np.flatnonzero(start).tolist(), np.flatnonzero(end).tolist()):
             runs.setdefault(int(mesh[a]), []).append((int(first[a]), int(first[b] + count[b] - first[a])))
-        self._draw_cache = (c.copy(), R, runs)
         return runs
 
     def height_at(self, x, y):
@@ -915,14 +1226,18 @@ class Renderer:
         return self.height_at(min(max(x, x0), x1), min(max(y, y0), y1))
 
     def home(self):
+        self.tracking = None
+        self.lens = 1
         c = (self.map.meta.get("camera") if self.map else None) or {}
         t = c.get("target") or [0, 0, 0]
         self.orbit = {"target": [float(t[0]), float(t[2] if len(t) > 2 else 0), -float(t[1])],
                       "yaw": math.radians(c.get("yaw", -35)), "pitch": math.radians(c.get("pitch", 40)),
                       "dist": float(c.get("distance", 450))}
-        self.set_mode("orbit")
+        self.mode = "orbit"
 
     def set_mode(self, mode):
+        self.tracking = None
+        self.lens = 1
         if mode == "walk" and self.mode != "walk":
             t = self.orbit["target"]
             self.walk = {"pos": [t[0], 1.6, t[2]], "yaw": self.orbit["yaw"], "pitch": 0.05}
@@ -931,22 +1246,59 @@ class Renderer:
             w = self.walk
             f = (-math.sin(w["yaw"]), -math.cos(w["yaw"]))
             self.orbit.update(target=[w["pos"][0] + f[0] * 60, 0.0, w["pos"][2] + f[1] * 60],
-                              yaw=w["yaw"], pitch=0.5, dist=160.0)
+                              yaw=w["yaw"], pitch=0.5, dist=160.0, level=None, sight=False)
         self.mode = mode
 
     def fly_to(self, enu, dist=140.0):
+        self.set_mode("orbit")
+        self.orbit["level"] = None
+        self.orbit["sight"] = False
         self.orbit["target"] = [enu[0], 0.0, -enu[1]]
         self.orbit["dist"] = dist
         self.orbit["pitch"] = max(self.orbit["pitch"], 0.45)
-        self.set_mode("orbit")
 
-    def camera(self):
+    @property
+    def magnification(self):
+        return self.lens if self.sapporo and self.shader >= 3 else 1
+
+    def track(self, key):
+        """時刻の変化に合わせて天体の方に向く。解除後も視線はそのまま。"""
+        self.tracking = key if self.sapporo and self.shader >= 3 and key in star_guide.TARGETS else None
+        self._last_aim = None
+        if self.tracking and self.mode == "orbit":
+            self._track_eye = self.camera()["eye"].copy()
+
+    def _aim(self):
+        if self._last_aim == (self.tracking, self._sky_key):
+            return
+        key = self.tracking
+        self._last_aim = key, self._sky_key
+        direction = star_guide.sightline(key, *self._sky_key)
+        if direction[1] < .0 or (key not in ("sun","moon") and not celestial.is_night(*self._sky_key)):
+            self.tracking = None
+            return
+        yaw = math.atan2(-direction[0], -direction[2])
+        pitch = min(1.5706, math.asin(min(1., direction[1])))
+        if self.mode == "walk":
+            self.walk.update(yaw=yaw, pitch=pitch)
+        else:
+            # 回転中心を空中に移す。追尾時に視点が地上に引き戻されないようにする。
+            dist = min(self.orbit["dist"], 48.)
+            center = self._track_eye + dist*direction
+            self.orbit.update(yaw=yaw, pitch=-pitch, dist=dist, level=float(center[1]),
+                              target=center.tolist(), sight=True)
+
+    def camera(self, pixel_offset=None):
         w, h = self.size
         aspect = w / max(h, 1)
         o, wk = self.orbit, self.walk
-        o["target"][1] = self.height_at(o["target"][0], -o["target"][2])
+        ground = self.height_at(o["target"][0], -o["target"][2])
+        o["target"][1] = (o["level"] if o.get("sight") else
+                          ground if o.get("level") is None else max(ground, o["level"]))
         wk["pos"][1] = self.height_at(wk["pos"][0], -wk["pos"][2]) + 1.6 + self.jump_h - self.step_lag
         if self.mode == "orbit":
+            if o.get("level") is not None and not (o.get("sight") and self.tracking):
+                o["pitch"] = max(o["pitch"],self._orbit_floor())
             back = np.array([math.sin(o["yaw"]) * math.cos(o["pitch"]), math.sin(o["pitch"]),
                              math.cos(o["yaw"]) * math.cos(o["pitch"])])
             eye = np.array(o["target"]) + back * o["dist"]
@@ -957,9 +1309,13 @@ class Renderer:
             eye = np.array(wk["pos"], float)
             center, fov, near = eye + look, 72.0, 0.15
         far = max(6000.0, getattr(self, "ground_extent", 1000) * 4)
-        vp = perspective(math.radians(fov), aspect, near, far) @ look_at(eye, center, [0, 1, 0])
-        self.fov = math.radians(fov)
-        th = math.tan(math.radians(fov) / 2)
+        # 望遠では視点を動かさず焦点距離だけを変える。水鏡や選択判定も同じ投影を使う。
+        th = math.tan(math.radians(fov) / 2) / self.magnification
+        self.fov = 2. * math.atan(th)
+        vp = perspective(self.fov, aspect, near, far) @ look_at(eye, center, [0, 1, 0])
+        if pixel_offset is not None:
+            # 静止画の標本ごとに投影中心を 1 画素未満ずらす。視点や焦点距離は変えない。
+            vp[:2] += vp[3] * (2.*np.asarray(pixel_offset)/[w,h])[:,None]
         self.cam = {"eye": eye, "vp": vp, "inv": np.linalg.inv(vp), "near": near, "far": far, "tan": (th * aspect, th)}
         return self.cam
 
@@ -975,7 +1331,45 @@ class Renderer:
                 "zenith": np.array([0.22 - warm * 0.08, 0.45 - warm * 0.15, 0.80 - warm * 0.2]),
                 "horizon": np.array([0.72 + warm * 0.2, 0.80 - warm * 0.05, 0.88 - warm * 0.25])}
 
+    def set_sky(self, day, hour, animate=False):
+        """空と時計の時刻を設定。手動の時刻指定と早送りは昼夜をまたいでも即座に追従。"""
+        self.sky_date = day
+        self.night = celestial.is_night(day,hour)
+        if self.night:
+            self.night_hour = hour
+        else:
+            self.hour = hour
+        if not animate:
+            self._sky_switch = self.night
+            self._sky_transition = None
+
+    def _update_sky_time(self, dt):
+        """時刻の変更は直ちに反映。夜モードを切り替えたときだけ夕方や朝を経由する。"""
+        hour = self.night_hour if self.night else self.hour
+        if dt <= .0 or self._sky_hour is None:
+            self._sky_transition = None
+        elif self._sky_switch != self.night:
+            self._sky_transition = (self._sky_hour, hour, .0)
+        self._sky_switch = self.night
+        if self._sky_transition is not None:
+            start, end, t = self._sky_transition
+            t += dt / 1.45
+            if t >= 1. or end != hour:
+                self._sky_transition = None
+            else:
+                self._sky_transition = (start, end, t)
+                hour = start + (end-start)*t*t*(3.-2.*t)
+        key = self.sky_date, hour
+        if key != self._sky_key:
+            self.shadow_dirty = True
+        self._sky_hour, self._sky_key = hour, key
+
     def sun(self):
+        if self.sapporo and self.shader >= 3:
+            sky = celestial.lighting(self.sky_date, self._sky_hour if self._sky_hour is not None else
+                                     (self.night_hour if self.night else self.hour), self.natural_disks)
+            self.night_t = sky["night"]
+            return self._weather_light(sky)
         day = self.sun_day()
         k = self.night_t
         if k <= 0:
@@ -992,7 +1386,8 @@ class Renderer:
     def weather_goal(self):
         """選んだ天気のときの空模様（行き着く先）"""
         w = self.weather
-        return {"oc": {"rain": 1.0, "snow": 0.92}.get(w, 0.0), "wet": 1.0 if w == "rain" else 0.0,
+        after = self.sapporo and self.shader >= 3 and self.sky_effect == "rainbow" and w == "clear"
+        return {"oc": {"rain": 1.0, "snow": 0.92}.get(w, 0.0), "wet": 1.0 if w == "rain" else .78 if after else 0.0,
                 "rain": 1.0 if w == "rain" else 0.0, "fall": 1.0 if w == "snow" else 0.0,
                 "cover": 1.0 if self.snow_cover else 0.0}
 
@@ -1038,26 +1433,44 @@ class Renderer:
         return out
 
     # ---------------------------------------------------------------- 入力
+    def _orbit_floor(self):
+        o = self.orbit
+        if o.get("level") is None:
+            return .05
+        if o.get("sight"):
+            back = o["dist"]*math.cos(o["pitch"])
+            x = o["target"][0]+math.sin(o["yaw"])*back
+            z = o["target"][2]+math.cos(o["yaw"])*back
+            slope = (self.height_at(x,-z)+1.5-o["level"])/max(1.,o["dist"])
+            return math.asin(max(-.99999999, min(.99999999, slope)))
+        height = o["level"]-self.height_at(o["target"][0],-o["target"][2])
+        return max(-.4,min(.05,(1.6-height)/max(1.,o["dist"])))
+
     def rotate(self, dx, dy):
+        self.tracking = None
+        dx, dy = dx / self.magnification, dy / self.magnification
         if self.mode == "orbit":
             self.orbit["yaw"] -= dx * 0.005
-            self.orbit["pitch"] = min(max(self.orbit["pitch"] + dy * 0.005, 0.05), 1.55)
+            self.orbit["pitch"] = min(max(self.orbit["pitch"] + dy * 0.005, self._orbit_floor()), 1.55)
         else:
             self.walk["yaw"] += dx * 0.004
-            self.walk["pitch"] = min(max(self.walk["pitch"] + dy * 0.004, -1.45), 1.45)
+            self.walk["pitch"] = min(max(self.walk["pitch"] + dy * 0.004, -1.45), 1.5706 if self.sapporo else 1.45)
 
     def look(self, dx, dy, sens=0.0022):
         """歩行中のマウス視点（マウスを右へ動かすと右を、上へ動かすと上を向く）"""
         if self.mode != "walk":
             return
+        self.tracking = None
+        sens /= self.magnification
         self.walk["yaw"] -= dx * sens
-        self.walk["pitch"] = min(max(self.walk["pitch"] - dy * sens, -1.45), 1.45)
+        self.walk["pitch"] = min(max(self.walk["pitch"] - dy * sens, -1.45), 1.5706 if self.sapporo else 1.45)
 
     def pan(self, dx, dy):
         if self.mode != "orbit":
             return
+        self.tracking = None
         o = self.orbit
-        s = o["dist"] * 0.0016
+        s = o["dist"] * 0.0016 / self.magnification
         rt = (math.cos(o["yaw"]), -math.sin(o["yaw"]))
         fw = (-math.sin(o["yaw"]), -math.cos(o["yaw"]))
         o["target"][0] += (-rt[0] * dx + fw[0] * dy) * s
@@ -1065,6 +1478,7 @@ class Renderer:
 
     def zoom(self, delta):
         if self.mode == "orbit":
+            self.tracking = None
             self.orbit["dist"] = min(max(self.orbit["dist"] * math.exp(delta * 0.0012), 15),
                                      getattr(self, "ground_extent", 1000) * 2.5)
         else:
@@ -1162,6 +1576,8 @@ class Renderer:
 
         for m in self.meshes:
             L = m["layer"]
+            if m["name"] == bridges.NAME and self.shader < 3:
+                continue
             if not self.layer_visible.get(L, True) or (L == 7 and not self.layer_visible["ground"]):
                 continue
             r = m["ray"]
@@ -1233,7 +1649,11 @@ class Renderer:
         return {"vao": vao, "bufs": bufs, "tex": tex, "size": (W, H), "shown": "", "style": mk.get("style")}
 
     def update_clock(self, c):
-        txt = time.strftime("%H:%M")
+        if self.sapporo and self.shader >= 3 and self.clock_follows_sky and self._sky_hour is not None:
+            h,m = divmod(round(self._sky_hour*60)%1440,60)
+            txt = f"{h:02d}:{m:02d}"
+        else:
+            txt = time.strftime("%H:%M")
         if c["shown"] == txt or not self.make_clock_texture:
             return
         c["shown"] = txt
@@ -1290,7 +1710,6 @@ class Renderer:
         return c, float(R)
 
     def render_shadow(self, sun):
-        ctx = self.ctx
         c, R = self.shadow_focus()
         self.shadow_c, self.shadow_R = c, R
         # 光の来る側は、範囲の外の高い建物の影も落ちるよう十分手前から写す
@@ -1300,18 +1719,71 @@ class Renderer:
         up = [0, 0, 1] if abs(sun["dir"][1]) > 0.99 else [0, 1, 0]
         self.light_vp = ortho(-R, R, -R, R, 1, far) @ look_at(eye, c, up)
         self.shadow_bias = max(0.25, 2 * R / self.shadow_size * 2.0) / far
-        self.shadow_fbo.use()
-        self.shadow_fbo.clear(depth=1.0)
-        ctx.enable(moderngl.DEPTH_TEST)
-        ctx.polygon_offset = (1.5, 3.0)
-        self._set(self.prog_depth, "uLightVP", glmat(self.light_vp))
-        for m in self.meshes:
-            L = m["layer"]
-            if not self.layer_visible.get(L, True) or L in (2, 3, 7, 8, 12):
-                continue
-            m["dvao"].render(moderngl.TRIANGLES)
-        ctx.polygon_offset = (0.0, 0.0)
+        detail = self.sapporo and self.shader >= 3
+        if detail:
+            self.light_vp = shadow_detail.snapped(self.light_vp, self.shadow_size)
+            self.shadow_bias = max(.038, 2*R/self.shadow_size*1.13) / far
+        winter = detail and self._winter_shadow and self.map.trees is not None
+        self._draw_shadow(self.light_vp, self.shadow_fbo, 2 if winter else 0, detail)
         self.shadow_dirty = False
+
+    def _draw_shadow(self, vp, fbo, tree_mode, cull, roof=False):
+        ctx = self.ctx
+        fbo.use()
+        fbo.clear(depth=1.0)
+        ctx.enable(moderngl.DEPTH_TEST)
+        ctx.disable(moderngl.CULL_FACE | moderngl.BLEND)
+        ctx.polygon_offset = (1.24, 2.) if cull else (1.5, 3.)
+        self._set(self.prog_depth, "uLightVP", glmat(vp))
+        runs = None
+        if cull and self.cells is not None:
+            runs = self._runs(self.cells,shadow_detail.visible_cells(self.cells,vp))
+        for i,m in enumerate(self.meshes):
+            L = m["layer"]
+            if m["name"] == bridges.NAME and self.shader < 3:
+                continue
+            if not self.layer_visible.get(L, True) or L in (2, 3, 8, 12):
+                continue
+            if (not roof and L == 7) or (roof and L == 5):
+                continue
+            self._set(self.prog_depth,"uTreeDepth",tree_mode if L == 5 else 0)
+            close_cars = cull and self.fleet and self.fleet.active and m["ray"].get("fleet")
+            if close_cars:
+                self.fleet.begin(self.prog_depth)
+            if runs is not None and m["celled"]:
+                for first, count in runs.get(i,()):
+                    m["dvao"].render(moderngl.TRIANGLES,vertices=count,first=first)
+            else:
+                m["dvao"].render(moderngl.TRIANGLES)
+            if close_cars:
+                self.fleet.finish(self.prog_depth,depth=True)
+        ctx.polygon_offset = (0.0, 0.0)
+
+    def _near_shadows(self, cam, sun, tick, force):
+        c,R,fade = shadow_detail.Detail.focus(self,cam)
+        if self.detail_shadow and self.detail_shadow.level != self.quality:
+            self.detail_shadow.release()
+            self.detail_shadow = None
+        if self.detail_shadow is None:
+            if fade <= 0.:
+                return
+            self.detail_shadow = shadow_detail.Detail(self.ctx,self.quality)
+        near = self.detail_shadow
+        force = force or near.fade <= .0 or near.changed(c,R)
+        near.fade = fade
+        if near.fade <= .0:
+            return
+        if force:
+            near.center, near.radius = c, R
+            ray = sun["dir"]
+            back = min(max(700.,260./max(ray[1],.05)),self.scene_radius*4.)
+            far = back + 280. + R
+            up = [0,0,1] if abs(ray[1]) > .99 else [0,1,0]
+            vp = ortho(-R,R,-R,R,1.,far) @ look_at(c+ray*back,c,up)
+            near.vp = shadow_detail.snapped(vp,near.size)
+            near.span = far - 1.
+            self._draw_shadow(near.vp, near.static, 1 if self.foliage else 0, True)
+        near.animate(self,cam["eye"],tick,force)
 
     def _scene(self, cam, sun, night_t, shadows, fog, sel=0.0, rng=None, wx=None):
         """地図の本体（地面・建物・道路など）を、いま使っている描画先に描く"""
@@ -1320,6 +1792,10 @@ class Renderer:
         S = lambda k, v: self._set(p, k, v)  # noqa: E731
         S("uVP", glmat(cam["vp"]))
         S("uLightVP", glmat(self.light_vp))
+        high = bool(self.sapporo and wx and self.shader >= 3)
+        S("uNormalBias", max(.035,float(self.shadow_R)*1.6/self.shadow_size) if high else .35)
+        shadow_detail.bind(self.detail_shadow,p,high and shadows)
+        night_lights.bind(self, p, high)
         S("uModel", glmat(np.eye(4)))
         S("uTint", (0.0, 0.0, 0.0, 0.0))
         S("uColDef", (0.8, 0.8, 0.8, 1.0))
@@ -1336,16 +1812,21 @@ class Renderer:
         (flow_t or self.no_light).use(location=9)
         S("uFlowMap", 9)
         S("uHasFlow", 1.0 if flow_t is not None else 0.0)
+        shore = self.textures.get(self.shore_id)
+        S("uShore", 7)
+        S("uHasShore", bool(shore is not None))
+        (shore or self.no_light).use(location=7)
         nw = (self.no_win + [-9, -9, -9, -9])[:4]
         S("uNoWin", tuple(float(x) for x in nw))
         (self.light_tex or self.no_light).use(location=2)
         S("uLightMap", 2)
-        self.feat_tex.use(location=3)
-        S("uFeatTex", 3)
+        precipitation.bind(self,p,high)
         self.fac_tex.use(location=5)
         S("uFacTex", 5)
+        S("uFeatureRow", self.feature_row)
         S("uFacade", 0.0)
-        S("uTime", float(time.time() - self.t0))
+        tick = float(wx["time"]) if wx else self.tick
+        S("uTime", tick)
         S("uSway", float(self.sway) * (1.0 + 0.8 * float((wx or {}).get("rain", 0.0))))      # 木の揺れ（雨の日は風が強い）
         S("uLightB", tuple(map(float, self.light_b)))
         S("uGround", tuple(map(float, self.light_g)))
@@ -1364,15 +1845,43 @@ class Renderer:
         S("uDrawW", float(rng[2]) if rng else 1.0)
         S("uOvercast", float(wx["oc"]) if wx else 0.0)                       # 天気（ミニマップはいつも晴れ・雪なし）
         S("uWet", float(wx["wet"]) if wx else 0.0)
+        S("uRain", float(wx["rain"]) if wx else 0.0)
+        S("uFall", float(wx["fall"]) if wx else 0.0)
         S("uSnow", float(wx["cover"]) if wx else 0.0)
+        S("uSeason", seasons.calendar(self) if high else (0.,0.,0.,0.))
         S("uGrade", float(wx["grade"]) if wx else 1.0)
         S("uSSR", 1.0 if (wx and wx["ssr"]) else 0.0)
         S("uShade", int(self.shader) if wx else min(int(self.shader), 2))    # ミニマップは「標準」まで
+        S("uSapporo", high)
+        S("uTownFade", (2 if self.atmosphere.detail else 1) if high and self.atmosphere.backdrop > .0 else 0)
+        S("uPlaneClip", tuple(wx["clip"]) if wx and "clip" in wx else (.0,.0,.0,.0))
+        S("uBasinCount", 0)
+        S("uFootingCount", 0)
+        S("uWaves", 6)
+        contact = self.fleet.contacts if high and self.fleet and self.layer_visible.get(9,True) else 0
+        S("uUnderCount", contact)
+        if contact:
+            p["uUnderCar"].write(self.fleet.occluders)
+        trees = .0
+        if high:
+            self.atmosphere.bind(p)
+            if self.layer_visible.get(5, True) and self.foliage:
+                trees = self.foliage.distance(self.quality)
+            self.water.waves.use(location=6)
+            plane = self.water.plane
+            S("uWaterLevel", tuple(plane) if plane is not None else (.0,.0,.0,.0))
+            S("uHeightScale", self.water.height_scale)
+            S("uWaveGain", self.wave_scale)
+            if self.map.footings is not None and self.layer_visible.get(6,True):
+                self.water.footings(p,cam["eye"],self.map.footings)
+            if self.fountains and self.layer_visible[4]:
+                self.fountains.set_basins(p, cam, rng)
+        S("uTreeRange", trees)
         so = self.snow_opts
         S("uSnowOpt", (SNOW_AMOUNT[int(so["amount"])], float(so["road"]), 1.0 if so["walk"] else 0.0, 0.0))
         S("uSnowOpt2", (1.0 if so["roof"] else 0.0, 1.0 if so["trees"] else 0.0, 1.0 if so["ice"] else 0.0, 0.0))
         S("uBank", (0.0, 0.0, 1.0, 0.0))
-        runs = self._draw_runs(rng)
+        runs = self._draw_runs(rng, cam if high else None)
         S("uLayer", 0)
         S("uHasSurf", (0.0, 0.0))
         self.shadow_tex.use(location=1)
@@ -1389,6 +1898,8 @@ class Renderer:
             S("uColDef", (0.8, 0.8, 0.8, 1.0))
         for i, m in enumerate(self.meshes):
             L = m["layer"]
+            if m["name"] == bridges.NAME and not high:
+                continue
             if not self.layer_visible.get(L, True):
                 continue
             if L == 7 and not self.layer_visible["ground"]:
@@ -1404,20 +1915,38 @@ class Renderer:
             S("uHas", m["has"])
             S("uHasSurf", m.get("surf", (0.0, 0.0)))
             S("uLayer", int(L))
+            S("uProp", PROP_FINISH.get(m["name"],0))
             S("uMode", (1 if L == 7 else 3 if L == 10 else 4 if L == 12 else 2) if m["tex"] else 0)
             S("uFacade", 1.0 if (L == 1 and not m["tex"] and m["has"][2] > 0.5) else 0.0)
             if m["tex"]:
                 m["tex"].use(location=0)
+            close_cars = high and self.fleet and self.fleet.active and m["ray"].get("fleet")
+            if close_cars:
+                self.fleet.begin(p)
+            waves = m.get("waves") if high and self.quality>0 and "clip" not in wx else None
+            if waves is not None:
+                part = waves.begin(self, cam["eye"], part, len(m["ray"]["idx"]), water._split_triangle)
             if part is None:
                 m["vao"].render(moderngl.TRIANGLES)
             else:
                 for f0, n in part:
                     m["vao"].render(moderngl.TRIANGLES, vertices=n, first=f0)
+            if close_cars:
+                self.fleet.finish(p)
+            if waves is not None:
+                waves.draw(p)
             if overlay:
                 ctx.polygon_offset = (0.0, 0.0)
         S("uHasSurf", (0.0, 0.0))
+        S("uProp", 0)
         if wx and wx["cover"] > 0.01 and self.snow_opts["banks"] and self.bank_src is not None:
             self._draw_banks(wx, rng)
+        if trees > 0.:
+            self.foliage.render(self, cam, sun, fog, wx, rng, tick, trees, shadows)
+        if high and self.meadow and self.quality > 0:
+            self.meadow.render(self,cam,sun,wx,tick,shadows)
+        if self.detail_shadow is not None:
+            self.detail_shadow.raw.clear(location=14)
         S("uLayer", 0)
 
     def _draw_banks(self, wx, rng):
@@ -1498,25 +2027,135 @@ class Renderer:
         row = px * 4
         return b"".join(data[k:k + row] for k in range(len(data) - row, -1, -row))     # 下の行から → 上の行から
 
-    def frame(self, fbo, w, h, dt):
+    def _draw_fountains(self, cam, sun, fbo, rng, clip=None):
+        if not self.fountains or not self.layer_visible[4] or (self.wx["cover"] > .5 and self.snow_opts["ice"]):
+            return
+        fbo.depth_mask = False
+        self._mask(fbo, False)
+        scale = .5 / math.tan(.5*self.fov) / (self.water.OVERSCAN if clip is not None else 1.)
+        self.fountains.render(cam, sun, self.tick, fbo.size, scale, self.quality, rng, self.atmosphere, clip)
+        self._mask(fbo, True)
+        fbo.depth_mask = True
+
+    def _draw_glow(self, cam, fbo, rng, clip=None):
+        """夜の灯具まわりの光。水面の反射にも同じ時刻と明るさを渡す。"""
+        if not self.glow or self.night_t <= .01 or not self.layer_visible.get(11, True):
+            return
+        ctx, g = self.ctx, self.prog_glow
+        high = self.sapporo and self.shader >= 3
+        scale = self.water.OVERSCAN if clip is not None else 1.
+        self._set(g, "uVP", glmat(cam["vp"]))
+        self._set(g, "uPx", float(fbo.size[1] / (2 * math.tan(self.fov / 2) * scale)))
+        self._set(g, "uTime", self.tick)
+        self._set(g, "uNight", float(self.night_t))
+        self._set(g, "uDrawC", tuple(map(float, rng[0])) if rng else (0.0, 0.0, 0.0))
+        self._set(g, "uDraw", float(rng[1]) if rng else 0.0)
+        self._set(g, "uDrawW", float(rng[2]) if rng else 1.0)
+        self._set(g, "uSapporo", high)
+        if high:
+            self._set(g, "uEye", tuple(cam["eye"]))
+            self._set(g, "uGlowClip", tuple(clip) if clip is not None else (.0,.0,.0,.0))
+            self._set(g, "uHaze", float(max(self.wx["rain"], self.wx["fall"])))
+            liquid = self.layer_visible[4] and not (self.wx["cover"] > .5 and self.snow_opts["ice"])
+            self._set(g, "uGlowLayers", (int(self.layer_visible[9]), int(liquid), int(self.layer_visible[1])))
+        ctx.enable(moderngl.BLEND | moderngl.PROGRAM_POINT_SIZE)
+        ctx.blend_func = (moderngl.ONE, moderngl.ONE)
+        fbo.depth_mask = False
+        self._mask(fbo, False)
+        count = self.glow["all" if high and self.layer_visible[6] else "count"]
+        if count:
+            self.glow["vao"].render(moderngl.POINTS, vertices=count)
+        self._mask(fbo, True)
+        fbo.depth_mask = True
+        ctx.disable(moderngl.BLEND)
+        ctx.blend_func = moderngl.DEFAULT_BLENDING
+
+    def _water_view(self, cam, sun, size, fog, wx):
+        """岸・木・橋の形と点灯中の窓を反転視点から描く。水自身をそこへ映さない。"""
+        ctx = self.ctx
+        if self.water is None:
+            self.water = water.Mirror(ctx)
+        if self.fountains is None and self.map and self.map.fountains:
+            self.fountains = fountains.Fountains(ctx,self.map.fountains)
+        m = self.water
+        if not self.targets or not self.map:
+            m.plane = None
+            return
+        if not m.begin(self.map.water_planes, cam, size, self.quality,
+                       self.layer_visible["ground"] and self.layer_visible[7], self.layer_visible[4]):
+            return
+        ctx.disable(moderngl.CULL_FACE | moderngl.BLEND | moderngl.DEPTH_TEST)
+        self.atmosphere.draw(m.camera, m.fbo.size[1], .0)
+        ctx.enable(moderngl.DEPTH_TEST)
+        radius = (0.,360.,640.,900.,1200.)[self.quality]
+        bounds = self.draw_range()
+        if bounds is None or radius < bounds[1]:
+            bounds = (cam["eye"], radius, radius*.23)
+        main_cache = self._draw_cache
+        self._draw_cache = self._water_draw_cache
+        self._scene(m.camera, sun, float(self.night_t), self.shadows_on, fog, rng=bounds,
+                    wx=dict(wx, clip=m.plane, ssr=False))
+        self._draw_fountains(m.camera, sun, m.fbo, bounds, m.plane)
+        self._draw_glow(m.camera, m.fbo, bounds, m.plane)
+        self._water_draw_cache, self._draw_cache = self._draw_cache, main_cache
+
+    def frame(self, fbo, w, h, dt, *, time_s=None, pixel_offset=None):
         ctx = self.ctx
         self.size = (w, h)
         self.update_walk(dt)
         goal = 1.0 if self.night else 0.0
-        if self.night_t != goal:
+        sky_active = self.sapporo and self.shader >= 3
+        if sky_active:
+            self._update_sky_time(dt)
+            if self.tracking:
+                self._aim()
+        elif self._sky_key is not None:
+            self.tracking = None
+            self._sky_key = self._sky_hour = self._sky_switch = self._sky_transition = None
+            self.night_t = goal
+        elif self.night_t != goal:
             before = self.night_t > 0.5
             self.night_t = goal if abs(goal - self.night_t) < 0.02 else self.night_t + (goal - self.night_t) * min(dt * 4, 1)
             if (self.night_t > 0.5) != before:
                 self.shadow_dirty = True
         self.step_weather(dt)
         sun = self._sun = self.sun()
-        cam = self.camera()
+        cam = self.camera(pixel_offset)
+        # 葉・光・噴水・水鏡を同じ瞬間で描く。連番の撮影時だけ再生秒を明示できる。
+        tick = self.tick = float(time.time()-self.t0 if time_s is None else time_s)
         if self.map:
+            if sky_active:
+                if self.map.cars is not None and self.layer_visible.get(9,True):
+                    if self.fleet is None:
+                        self.fleet = vehicles.Fleet(self,self.map.cars)
+                    self.fleet.update(cam["eye"],self.quality,self.magnification)
+                if self.foliage is None and self.map.trees is not None and self.layer_visible.get(5,True):
+                    self.foliage = foliage.Foliage(ctx,self.map.trees)
+                leafless = seasons.calendar(self)[2] > .56
+                if self._winter_shadow != leafless:
+                    self._winter_shadow = leafless
+                    self.shadow_dirty = True
+                if precipitation.active(self.wx) and self.quality>0:
+                    if self.precipitation is None:
+                        self.precipitation = precipitation.Weather(ctx)
+                    self.precipitation.update(self,cam["eye"])
             c, R = self.shadow_focus()
             if abs(R / self.shadow_R - 1) > 0.3 or math.hypot(c[0] - self.shadow_c[0], c[2] - self.shadow_c[2]) > self.shadow_R * 0.3:
                 self.shadow_dirty = True
-            if self.shadow_dirty and self.shadows_on and self.shader >= 1:
-                self.render_shadow(sun)
+            if self.shadows_on and self.shader >= 1:
+                force = self.shadow_dirty
+                if force:
+                    self.render_shadow(sun)
+                if sky_active:
+                    self._near_shadows(cam,sun,tick,force)
+            if sky_active and self.night_t > .0 and self.layer_visible.get(11,True):
+                if self.lights is None:
+                    self.lights = night_lights.Lights(self)
+                self.lights.update(self, cam["eye"], perspective, look_at)
+            if sky_active and self.quality > 0 and self.mat_id in self.textures:
+                if self.meadow is None:
+                    self.meadow = meadow.Meadow(self)
+                self.meadow.update(self,cam)
         out_fbo = fbo
         sw, sh = w, h
         if self.bloom_on:
@@ -1524,23 +2163,39 @@ class Renderer:
         if self.targets:
             fbo = self.targets["scene_ms"]     # いったん明るさの上限がない画面に描き、最後に仕上げる
             sw, sh = self.targets["size"]      # 設定によっては画面より細かく（または粗く）描く
+        fog = max(1 / (getattr(self,"ground_extent",1000.) * 1.6), self.wx["rain"] / 2400.0, self.wx["fall"] / 1500.0)
+        wx = dict(self.wx, grade=self.weather_grade(), ssr=bool(self.targets) and self.shader >= 2,
+                  time=tick)
+        if sky_active:
+            if self.atmosphere is None:
+                self.atmosphere = atmosphere.Atmosphere(ctx, getattr(self.map, "origin", None))
+            backdrop = .0
+            if self.map and self.layer_visible.get(1,True) and self.quality>=1:
+                backdrop = max(.91,.00087*self.draw_dist) if self.draw_dist>0. else 39.
+            self.atmosphere.update(cam, sun, self.wx, self.quality, self.shader, wx["time"],
+                                   self.cloudiness,self.star_intensity,self.magnification,self.trails,
+                                   backdrop,self.sky_effect)
+            self._water_view(cam, sun, (sw,sh), fog, wx)
         fbo.use()
         ctx.viewport = (0, 0, sw, sh)
         fbo.clear(*sun["horizon"], 0.0 if self.targets else 1.0, depth=1.0)     # α = 濡れた地面が映す強さ（仕上げで使う）
         ctx.disable(moderngl.CULL_FACE | moderngl.BLEND)
         # 空
         ctx.disable(moderngl.DEPTH_TEST)
-        ps = self.prog_sky
-        self._set(ps, "uInvVP", glmat(cam["inv"]))
-        for k, v in (("uCam", cam["eye"]), ("uSunDir", sun["dir"]), ("uZenith", sun["zenith"]),
-                     ("uHorizon", sun["horizon"]), ("uSunCol", sun["col"])):
-            self._set(ps, k, tuple(map(float, v)))
-        self._set(ps, "uNight", float(self.night_t))
-        self._set(ps, "uTime", float(time.time() - self.t0))
-        self._set(ps, "uOvercast", float(self.wx["oc"]))
-        self._set(ps, "uAlpha", 0.0 if self.targets else 1.0)
-        self._set(ps, "uShade", int(self.shader))
-        self.sky_vao.render(moderngl.TRIANGLES, vertices=3)
+        if sky_active:
+            self.atmosphere.draw(cam, sh, 0. if self.targets else 1.)
+        else:
+            ps = self.prog_sky
+            self._set(ps, "uInvVP", glmat(cam["inv"]))
+            for k, v in (("uCam", cam["eye"]), ("uSunDir", sun["dir"]), ("uZenith", sun["zenith"]),
+                         ("uHorizon", sun["horizon"]), ("uSunCol", sun["col"])):
+                self._set(ps, k, tuple(map(float, v)))
+            self._set(ps, "uNight", float(self.night_t))
+            self._set(ps, "uTime", self.tick)
+            self._set(ps, "uOvercast", float(self.wx["oc"]))
+            self._set(ps, "uAlpha", 0.0 if self.targets else 1.0)
+            self._set(ps, "uShade", int(self.shader))
+            self.sky_vao.render(moderngl.TRIANGLES, vertices=3)
         ctx.enable(moderngl.DEPTH_TEST)
         if not self.map:
             if self.targets:
@@ -1549,9 +2204,9 @@ class Renderer:
         p = self.prog_main
         S = lambda k, v: self._set(p, k, v)  # noqa: E731
         rng = self.draw_range()
-        fog = max(1 / (self.ground_extent * 1.6), self.wx["rain"] / 2400.0, self.wx["fall"] / 1500.0)   # 雨や雪の日は遠くがかすむ
-        wx = dict(self.wx, grade=self.weather_grade(), ssr=bool(self.targets) and self.shader >= 2)
         self._scene(cam, sun, float(self.night_t), bool(self.shadows_on) and self.shader >= 1, fog, float(self.selected), rng, wx)
+        if sky_active:
+            self._draw_fountains(cam, sun, fbo, rng)
         # 電光時計
         if self.clocks and self.layer_visible.get(11, True):
             S("uMode", 3)
@@ -1579,24 +2234,7 @@ class Renderer:
             S("uModel", glmat(np.eye(4)))
             S("uTint", (0.0, 0.0, 0.0, 0.0))
         # 夜の光のにじみ
-        if self.glow and self.night_t > 0.01 and self.layer_visible.get(11, True):
-            g = self.prog_glow
-            self._set(g, "uVP", glmat(cam["vp"]))
-            self._set(g, "uPx", float(sh / (2 * math.tan(self.fov / 2))))
-            self._set(g, "uTime", float(time.time() - self.t0))
-            self._set(g, "uNight", float(self.night_t))
-            self._set(g, "uDrawC", tuple(map(float, rng[0])) if rng else (0.0, 0.0, 0.0))
-            self._set(g, "uDraw", float(rng[1]) if rng else 0.0)
-            self._set(g, "uDrawW", float(rng[2]) if rng else 1.0)
-            ctx.enable(moderngl.BLEND | moderngl.PROGRAM_POINT_SIZE)
-            ctx.blend_func = (moderngl.ONE, moderngl.ONE)
-            fbo.depth_mask = False
-            self._mask(fbo, False)                             # α（映す強さ）と面の向きは変えない
-            self.glow["vao"].render(moderngl.POINTS, vertices=self.glow["count"])
-            self._mask(fbo, True)
-            fbo.depth_mask = True
-            ctx.disable(moderngl.BLEND)
-            ctx.blend_func = moderngl.DEFAULT_BLENDING
+        self._draw_glow(cam, fbo, rng)
         self._precip(cam, sun, fbo, sh)
         if self.targets:
             self._post(out_fbo, w, h)
@@ -1622,7 +2260,7 @@ class Renderer:
         self._set(g, "uCam", tuple(map(float, eye)))
         self._set(g, "uRight", tuple(map(float, right)))
         self._set(g, "uUp", tuple(map(float, up)))
-        self._set(g, "uTime", float(time.time() - self.t0))
+        self._set(g, "uTime", self.tick)
         self._set(g, "uPxAng", float(2 * math.tan(self.fov / 2) / max(sh, 1)))
         ctx.enable(moderngl.BLEND)
         ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
@@ -1631,6 +2269,9 @@ class Renderer:
         for kind, amt, n, box, col, wind in ((0.0, rain, 18000, 34.0, col_rain, (1.7, 0.0, 0.8)),
                                              (1.0, fall, 16000, 38.0, col_snow, (1.3, 0.0, 0.6))):
             if amt <= 0.01:
+                continue
+            if self.sapporo and self.shader>=3 and self.quality>0 and self.precipitation is not None:
+                self.precipitation.draw(self,cam,right,up,sh,kind,amt,col)
                 continue
             self._set(g, "uKind", kind)
             self._set(g, "uAmt", float(min(amt * 1.5, 1.0)))
@@ -1672,6 +2313,7 @@ class Renderer:
             t["norm_tex"].filter = (moderngl.NEAREST, moderngl.NEAREST)
             t["norm_tex"].repeat_x = t["norm_tex"].repeat_y = False
             t["scene"] = ctx.framebuffer([t["scene_tex"], t["norm_tex"]], t["depth_tex"])
+            t["finish"] = ctx.framebuffer([t["scene_tex"]])   # 札幌の反射光を重ねる。法線・深度は読み出し専用。
             t["wet_tex"] = ctx.texture((w, h), 4, dtype="f2")              # 濡れた地面の映り込みを足した絵
             t["wet"] = ctx.framebuffer([t["wet_tex"]])
             aw, ah = max(w // 2, 1), max(h // 2, 1)
@@ -1681,10 +2323,12 @@ class Renderer:
                 tex.filter = (moderngl.NEAREST, moderngl.NEAREST) if k == 0 else (moderngl.LINEAR, moderngl.LINEAR)
                 tex.repeat_x = tex.repeat_y = False
                 t["ao"].append((tex, ctx.framebuffer([tex]), (aw, ah)))
-            rt = ctx.texture((aw, ah), 2, dtype="f2")                  # 太陽の光の筋（半分の解像度）
+            rt = ctx.texture((aw, ah), 4, dtype="f2")                  # 散乱光 RGB ＋ 奥行き（半分の解像度）
             rt.filter = (moderngl.LINEAR, moderngl.LINEAR)
             rt.repeat_x = rt.repeat_y = False
             t["rays"] = (rt, ctx.framebuffer([rt]), (aw, ah))
+            meter = ctx.texture((32, 32), 4, dtype="f2")
+            t["meter"] = (meter, ctx.framebuffer([meter]))
             t["bloom"] = []
             bw, bh = max(w // 2, 1), max(h // 2, 1)
             for _ in range(6):
@@ -1705,10 +2349,39 @@ class Renderer:
         t = self.targets
         if not t:
             return
-        for o in [t["scene_ms"], t["scene"], t["scene_tex"], t["norm_tex"], t["depth_tex"], t["wet"], t["wet_tex"]] + t["rb"] + \
-                [x for b in t["bloom"] + t["ao"] + [t["rays"]] for x in b[:2]]:
+        for o in [t["scene_ms"], t["scene"], t["finish"], t["scene_tex"], t["norm_tex"], t["depth_tex"], t["wet"], t["wet_tex"]] + t["rb"] + \
+                [x for b in t["bloom"] + t["ao"] + [t["rays"], t["meter"]] for x in b[:2]]:
             o.release()
         self.targets = None
+
+    def _finish_reflection(self, targets):
+        """ガラスと濡れた路面はそれぞれの粗さに合わせる。水面の反射は既に処理済み。"""
+        ctx, p = self.ctx, self.prog_gloss
+        targets["finish"].use()
+        for i, (key, sampler) in enumerate((("wet_tex","uLight"), ("depth_tex","uDepth"), ("norm_tex","uNormals"))):
+            targets[key].use(location=i)
+            self._set(p, sampler, i)
+        projection = self.cam["vp"][[0,1,3], :3]
+        self._set(p, "uViewRay", glmat(np.linalg.inv(projection)))
+        self._set(p, "uVertical", tuple(map(float,projection[:,1])))
+        self._set(p, "uNF", (float(self.cam["near"]),float(self.cam["far"])))
+        self._set(p, "uQuality", int(self.quality))
+        ctx.enable(moderngl.BLEND)
+        ctx.blend_func = (moderngl.ONE, moderngl.ONE)
+        self.gloss_vao.render(moderngl.TRIANGLES, vertices=3)
+        ctx.disable(moderngl.BLEND)
+        ctx.blend_func = moderngl.DEFAULT_BLENDING
+
+    def _meter_sun(self, t):
+        """都市の深度と、雲・山を通った光量を円盤の範囲で積分。GPU 内で完結する。"""
+        tex, fb = t["meter"]
+        fb.use()
+        self.atmosphere.bind(self.prog_meter)
+        t["depth_tex"].use(location=2)
+        self.prog_meter["uDepth"].value = 2
+        self.prog_meter["uProject"].write(glmat(self.cam["vp"][[0,1,3], :3]))
+        self.post_vao["meter"].render(moderngl.TRIANGLES, vertices=3)
+        tex.build_mipmaps()
 
     def _post(self, out_fbo, w, h):
         ctx, t = self.ctx, self.targets
@@ -1738,7 +2411,7 @@ class Renderer:
             self._set(pw, "uHorizon", tuple(map(float, sun["horizon"])))
             self._set(pw, "uZenith", tuple(map(float, sun["zenith"])))
             self._set(pw, "uNF", (float(self.cam["near"]), float(self.cam["far"])))
-            self._set(pw, "uTime", float(time.time() - self.t0))
+            self._set(pw, "uTime", self.tick)
             self._set(pw, "uNight", night)
             self._set(pw, "uRain", float(self.wx["rain"]))
             self._set(pw, "uSteps", int(self.q["ssr"] * (1.5 if shade >= 4 else 1.0)))
@@ -1746,9 +2419,15 @@ class Renderer:
             self._set(pw, "uSunDir", tuple(map(float, sun["dir"])))
             self._set(pw, "uSunCol", tuple(map(float, sun["col"])))
             self._set(pw, "uOvercast", float(self.wx["oc"]))
+            self.shadow_tex.use(location=9)
+            self._set(pw, "uCityShadow", 9)
+            self._reflection_uniforms(pw, sun)
             self.wet_vao.render(moderngl.TRIANGLES, vertices=3)
             scene.filter = (moderngl.LINEAR, moderngl.LINEAR)
-            scene = t["wet_tex"]
+            if self.sapporo and shade>=3:
+                self._finish_reflection(t)
+            else:
+                scene = t["wet_tex"]
         if ao_on:                                                # 隅の陰（半分の解像度）
             (a_tex, a_fb, a_size), (b_tex, b_fb, _) = t["ao"]
             a_fb.use()
@@ -1766,13 +2445,28 @@ class Renderer:
         # 太陽の光の筋（「写実」だけ）とレンズフレア（「リアル」以上）: 太陽が画面の中か近くにあって、晴れた昼のとき
         ray_amt, sun_uv = 0.0, (0.5, 0.5, 0.0)
         if shade >= 3 and self.map and self.cam and night < 0.5 and self.wx["oc"] < 0.98:
-            q = self.cam["vp"] @ np.append(np.asarray(self.cam["eye"], float) + np.asarray(sun["dir"], float) * 1e5, 1.0)
+            direction = sun["sun"] if self.sapporo else sun["dir"]
+            q = self.cam["vp"] @ np.append(direction, .0)
             if q[3] > 0:
                 u, v = float(q[0] / q[3]) * 0.5 + 0.5, float(q[1] / q[3]) * 0.5 + 0.5
                 if -0.4 < u < 1.4 and -0.4 < v < 1.4:
                     sun_uv = (u, v, 1.0 if (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0) else 0.0)
                     ray_amt = (1.0 - self.wx["oc"]) * (1.0 - 2.0 * night) * min(max(float(sun["dir"][1]) * 6.0, 0.0), 1.0)
-        if ray_amt > 0.0 and shade >= 4:
+        beams = False
+        flare = (1.0 if shade >= 4 else 0.75) * ray_amt * sun_uv[2]
+        if self.sapporo and self.map and shade >= 3:
+            # 望遠で円盤の中心が先に画面外へ出ても、見える部分の光は残す。
+            radius = .5*sun["sun_size"]/self.cam["tan"][1]
+            margin = min(sun_uv[0], 1.-sun_uv[0], sun_uv[1], 1.-sun_uv[1])
+            flare = (1. if shade >= 4 else .75)*ray_amt if self.flare_on and margin > -radius else .0
+            if flare > .0:
+                self._meter_sun(t)
+                self._set(self.prog_comp, "uDiskHeight", radius)
+            if self.quality > 0 and self.shadows_on:
+                if self.aerial is None:
+                    self.aerial = aerial_light.Aerial(ctx)
+                beams = self.aerial.draw(self, sun)
+        elif ray_amt > 0.0 and shade >= 4:
             r_tex, r_fb, _rs = t["rays"]
             r_fb.use()
             t["depth_tex"].use(location=0)
@@ -1812,10 +2506,16 @@ class Renderer:
         self._set(self.prog_comp, "uBloom", 1)
         self._set(self.prog_comp, "uBloomAmt", (0.14 + 0.2 * night) if shade >= 1 else 0.0)
         self._set(self.prog_comp, "uShade", shade)
+        self._set(self.prog_comp, "uSapporo", bool(self.sapporo and shade >= 3))
+        t["meter"][0].use(location=5)
+        self._set(self.prog_comp, "uMeter", 5)
         t["rays"][0].use(location=3)
         self._set(self.prog_comp, "uRays", 3)
-        self._set(self.prog_comp, "uRayAmt", 0.75 * ray_amt if shade >= 4 else 0.0)
-        self._set(self.prog_comp, "uFlare", (1.0 if shade >= 4 else 0.75) * ray_amt * sun_uv[2])
+        self._set(self.prog_comp, "uRayAmt", 0.75 * ray_amt if shade >= 4 and not self.sapporo else 0.0)
+        self._set(self.prog_comp, "uBeams", bool(beams))
+        if beams:
+            self._set(self.prog_comp, "uBeamNF", (self.cam["near"],self.cam["far"]))
+        self._set(self.prog_comp, "uFlare", flare)
         t["depth_tex"].use(location=4)
         self._set(self.prog_comp, "uDepthF", 4)
         self._set(self.prog_comp, "uAspect", tw / max(th, 1))
@@ -1824,6 +2524,11 @@ class Renderer:
         self._set(self.prog_comp, "uNight", night)
         t["ao"][1][0].use(location=2)
         self._set(self.prog_comp, "uAO", 2)
-        self._set(self.prog_comp, "uAOAmt", (0.85 - 0.3 * night) if ao_on else 0.0)
+        ao_strength = (0.37 - 0.13 * night) if self.sapporo and shade >= 3 else (0.85 - 0.3 * night)
+        self._set(self.prog_comp, "uAOAmt", ao_strength if ao_on else 0.0)
         self.post_vao["comp"].render(moderngl.TRIANGLES, vertices=3)
         ctx.enable(moderngl.DEPTH_TEST)
+        if self.sapporo and shade >= 3 and self.star_guide_enabled and self.make_star_labels and night > .0:
+            if self.guide is None:
+                self.guide = star_guide.Guide(ctx,self.atmosphere.star_directions,self.make_star_labels)
+            self.guide.draw(self.cam,self.atmosphere,t["depth_tex"],(w,h))

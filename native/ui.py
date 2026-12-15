@@ -41,13 +41,14 @@ GLYPH = {"menu": 0xE700, "search": 0xE721, "layers": 0xE81E, "pin": 0xE840, "sun
          "help": 0xE897, "full": 0xE740, "save": 0xE74E, "delete": 0xE74D, "check": 0xE73E, "down": 0xE70D,
          "right": 0xE76C, "left": 0xE76B, "up": 0xE70E, "city": 0xEC06, "building": 0xE731, "clock": 0xE823,
          "light": 0xE793, "edit": 0xE70F, "contrast": 0xE7A1, "bulb": 0xEA80, "rotate": 0xE7AD,
-         "play": 0xE768, "power": 0xE7E8, "mouse": 0xE962, "keyboard": 0xE765, "location": 0xE81D}
+         "play": 0xE768, "power": 0xE7E8, "mouse": 0xE962, "keyboard": 0xE765, "location": 0xE81D,
+         "star": 0xE734}
 FALLBACK = {"menu": "≡", "search": "⌕", "layers": "▤", "pin": "⚑", "sun": "☀", "moon": "☾", "info": "i",
             "camera": "◉", "home": "⌂", "add": "+", "remove": "−", "close": "×", "folder": "▣", "setting": "⚙",
             "view": "●", "hide": "○", "walk": "♟", "globe": "◍", "help": "?", "full": "⤢", "save": "▼",
             "delete": "✕", "check": "✓", "down": "▾", "right": "›", "left": "‹", "up": "▴", "city": "▥",
             "building": "▥", "clock": "◷", "light": "◐", "edit": "✎", "contrast": "◐", "bulb": "✦", "rotate": "⟳",
-            "play": "▶", "power": "⏻", "mouse": "◔", "keyboard": "⌨", "location": "◎"}
+            "play": "▶", "power": "⏻", "mouse": "◔", "keyboard": "⌨", "location": "◎", "star": "☆"}
 
 QSS = """
 QWidget#root { background: @bg@; }

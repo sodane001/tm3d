@@ -20,7 +20,7 @@ import winreg
 import zipfile
 
 APP = "TM3D Viewer"
-VERSION = "3.11.0"
+VERSION = "3.14.0"
 PUBLISHER = "TM3D Project"
 EXE = "TM3D Viewer.exe"
 UNINST_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TM3DViewer"

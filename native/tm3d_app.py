@@ -21,7 +21,7 @@ from datetime import datetime
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from PySide6.QtCore import (QObject, QPoint, QPointF, QRectF, QSettings, QStringListModel, Qt, QThread, QTimer,  # noqa: E402
+from PySide6.QtCore import (QFileSystemWatcher, QIODevice, QObject, QPoint, QPointF, QRectF, QSaveFile, QSettings, QSignalBlocker, QStringListModel, Qt, QThread, QTimer,  # noqa: E402
                             Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QCursor, QFont, QFontMetricsF, QIcon, QImage, QKeySequence,  # noqa: E402
                            QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QSurfaceFormat)
@@ -33,11 +33,17 @@ from PySide6.QtWidgets import (QApplication, QCompleter, QDialog, QDialogButtonB
 
 import moderngl  # noqa: E402
 
+import photograph  # noqa: E402
 import renderer as R  # noqa: E402
+import sapporo_scenes  # noqa: E402
+import tm3d_library as lib  # noqa: E402
+from sapporo_tour import Tour  # noqa: E402
+from sky_panel import SkyPanel, star_labels  # noqa: E402
+from tour_player import Controls as TourControls  # noqa: E402
 import ui  # noqa: E402
 
 APP = "TM3D Viewer"
-VERSION = "3.11.0"
+VERSION = "3.14.0"
 DATA = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), APP)
 
 
@@ -92,6 +98,7 @@ class Overlay(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.pin_rects = []
         self.message = ""
+        self.scenic = False
         self.f_lbl = QFont(self.font())
         self.f_lbl.setPointSizeF(9.0)
         self.f_pin = QFont(self.font())
@@ -119,7 +126,7 @@ class Overlay(QWidget):
         eye = r.cam["eye"]
         walk = r.mode == "walk"
         cands = []
-        for poi in r.map.pois:
+        for poi in (() if self.scenic else r.map.pois):
             is_b = poi.get("kind") == "building"
             if not (show_b if is_b else show):
                 continue
@@ -250,6 +257,8 @@ class GLView(QOpenGLWidget):
         self.placing = False
         self.last = time.time()
         self.overlay = Overlay(self)
+        self.tour = None
+        self.still = None
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(False)
         self.timer = QTimer(self)
@@ -305,6 +314,7 @@ class GLView(QOpenGLWidget):
             self.ctx = moderngl.create_context(require=330)
             self.r = R.Renderer(self.ctx)
             self.r.make_clock_texture = clock_image
+            self.r.make_star_labels = star_labels
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             self.gl_error = str(e)
@@ -316,11 +326,12 @@ class GLView(QOpenGLWidget):
         dt = min(now - self.last, 0.1)
         self.last = now
         self.r.draw_dist = float(self.draw_dist)
-        self.r.weather, self.r.snow_cover = self.weather, bool(self.snow_cover)
+        if self.tour is None:
+            self.r.weather, self.r.snow_cover = self.weather, bool(self.snow_cover)
         self.r.snow_opts = self.snow_opts
         if self.r.shader != self.shader:
             self.r.set_shader(self.shader)
-        if self.weather_snap:
+        if self.weather_snap and self.tour is None:
             self.r.snap_weather()
         if self.r.quality != self.quality:                 # グラフィックの設定が変わった
             try:
@@ -335,7 +346,7 @@ class GLView(QOpenGLWidget):
             except Exception as e:  # noqa: BLE001
                 traceback.print_exc()
                 self.load_failed = str(e) or type(e).__name__
-        if self.mini_req is not None and self.r.map is not None:      # ミニマップ（真上から見た図）を描き直す
+        if self.tour is None and self.mini_req is not None and self.r.map is not None:
             req, self.mini_req = self.mini_req, None
             try:
                 data = self.r.render_topdown(*req)
@@ -348,7 +359,11 @@ class GLView(QOpenGLWidget):
         w, h = max(1, round(self.width() * dpr)), max(1, round(self.height() * dpr))
         fbo = self.ctx.detect_framebuffer(self.defaultFramebufferObject())
         try:
-            self.r.frame(fbo, w, h, dt)
+            if self.tour is not None:
+                tick = self.tour.frame(time.perf_counter())
+                self.r.frame(fbo,w,h,.0,time_s=tick)
+            else:
+                self.r.frame(fbo, w, h, dt, time_s=self.still)
         except Exception:  # noqa: BLE001
             traceback.print_exc()
         sig = None
@@ -728,7 +743,7 @@ QUALITY_NOTE = (
     "画面の 1.5 倍の解像度で描いてから縮めます。性能の高い GPU 向けです。",
 )
 
-PAGES = (("layers", "layers", "レイヤー"), ("pins", "pin", "ピン"), ("display", "light", "表示の設定"),
+PAGES = (("layers", "layers", "レイヤー"), ("pins", "pin", "ピン"), ("sky", "star", "空と光"), ("display", "light", "表示の設定"),
          ("about", "info", "この地図について"))
 LAYER_NAMES = {1: "建物", 2: "道路（線の地図）", 3: "横断歩道", 4: "水域", 5: "樹木", 6: "高架橋・高架線",
                7: "地形・地面", 8: "路面標示", 9: "車両", 10: "看板", 11: "街灯・夜の明かり", 12: "車道・歩道・公園"}
@@ -789,6 +804,30 @@ TUTORIAL_IMG_W = 560      # 画像を出す幅（論理ピクセル。画像は 
 # 初めて入れたときは、いまの版の分に続けて TUTORIAL（基本の使い方）を出す。
 # 版を上げて、利用者に知らせたい変更があるときは、ここに足す（無ければ更新のときは何も出ない）。
 WHATS_NEW = {
+    "3.14.0": (
+        ("自分の地図", None,
+         "「TM3D 地図作成」と共通の地図フォルダー（ドキュメントの「TM3D 地図」）を作りました。はじめの画面の「自分の地図」に、ここにある地図が並びます。",
+         [("作った地図", "TM3D 地図作成で作った地図は、このフォルダーに保存され、すぐに一覧に出ます"),
+          ("地図を足す", "もらった .tm3d をフォルダーに入れるか、メニューの「この地図を『自分の地図』に入れる」でコピーできます"),
+          ("フォルダーを開く", "はじめの画面の「地図フォルダー」か、メニューの「地図フォルダーを開く」で開けます")]),
+    ),
+    "3.13.0": (
+        ("どの地図でも空と光", None,
+         "札幌だけだった「空と光」を、広島や「TM3D 地図作成」で作った地図でも使えるようにしました（「リアル」か「写実」のとき）。",
+         [("太陽と月", "地図の場所の緯度・経度から、日付と時刻に合わせて太陽と月の位置、夕焼けや月明かりを求めます"),
+          ("星空", "星・惑星・天の川が、その場所から見える位置に出ます。星の名前と星座線、望遠、星の軌跡も使えます"),
+          ("光の反射", "ガラスや水面、雨の路面に、空や画面の外の建物・木が映ります。レンズフレアも出ます"),
+          ("景色の一覧", "「景色を選ぶ」と風景ツアーは札幌の地図だけです。ほかの地図では「光・天気の調整」が開きます")]),
+    ),
+    "3.12.0": (
+        ("札幌の空と光", None,
+         "新しい札幌の地図を開き、左の「空と光」で気になる景色を選んでください。「リアル」か「写実」で楽しめます。",
+         [("太陽と雲", "大通の夕暮れを選んで「再生」を押すと、太陽が西の山に沈み、街に明かりがともります"),
+          ("光の反射", "札幌駅のガラスには星時計が、雨の交差点には街灯やヘッドライトが映ります"),
+          ("水辺の風景", "豊平川の流れ、菖蒲池の水鏡、大通公園の噴水を見比べられます。春の花や紅葉は日付に連動します"),
+          ("月と星", "望遠で星や月を追い、星座線や軌跡を重ねられます。「札幌の金環日食」「皆既月食」では食の経過も見られます"),
+          ("ツアーと撮影", "「風景ツアー」で自動で街を巡ります。「撮影」で操作画面やピンを隠し、4K・フル HD・縦長の画像を保存できます")]),
+    ),
     "3.11.0": (
         ("街の見え方が新しくなりました", None,
          "光と雨の描き方を強くしました（「表示の設定」→「シェーダー」で「リアル」以上のとき。日かげは「基本」以上）。",
@@ -852,6 +891,9 @@ class MainWindow(QMainWindow):
         self.thread = None
         self.pin_color = "red"
         self.quiet = False
+        self.start_options = {}
+        self.sky_mode = False
+        self.standard_time = 56, False
         self.page = None
         self.poi_index = {}
         self.layer_rows = {}
@@ -886,6 +928,9 @@ class MainWindow(QMainWindow):
         self.build_rail()
         self.build_side()
         self.build_floating()
+        self.tour_controls = TourControls(v)
+        self.tour_controls.stop.connect(self.end_tour)
+        self.tour_controls.full.connect(self.toggle_full)
         col = QVBoxLayout(root)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
@@ -897,7 +942,10 @@ class MainWindow(QMainWindow):
         row.addWidget(self.view, 1)
         col.addLayout(row, 1)
         v.resized.connect(self.layout_floating)
-        self.show_page(str(self.settings.value("page", "layers")) or None, save=False)
+        start_page = str(self.settings.value("page", "layers")) or None
+        self.pending_sky_page = start_page == "sky"
+        self.rail_btns["sky"].hide()
+        self.show_page("layers" if self.pending_sky_page else start_page, save=False)
         self.set_map_ui(False)
 
     # ---------------------------------------------------------------- 操作（ショートカット）
@@ -910,6 +958,8 @@ class MainWindow(QMainWindow):
             self.addAction(a)
             return a
         self.act_open = act("ファイルを開く…", self.open_dialog, QKeySequence.Open)
+        self.act_library = act("地図フォルダーを開く", self.open_library)
+        self.act_add_lib = act("この地図を「自分の地図」に入れる", self.add_to_library)
         self.act_save = act("ピンを地図ファイルに書き込んで保存…", self.save_pins, QKeySequence.Save)
         self.act_shot = act("画面を画像で保存…", self.save_image, "Ctrl+Shift+S")
         self.act_home = act("視点を初期位置に戻す", self.go_home, "Home")
@@ -926,10 +976,12 @@ class MainWindow(QMainWindow):
         m = ui.menu(self)
         m.addAction(self.act_open)
         sm = ui.menu(m, "地図を選ぶ")
-        for path, name, _d, size in self.map_list():
-            sm.addAction(f"{name}　（{size / 1e6:.0f} MB）").triggered.connect(lambda _=False, p=path: self.open_file(p))
+        self.fill_map_menu(sm)
         sm.setEnabled(bool(sm.actions()))
         m.addMenu(sm)
+        m.addAction(self.act_library)
+        self.act_add_lib.setEnabled(bool(self.current) and not self.in_library(self.current.path))
+        m.addAction(self.act_add_lib)
         m.addSeparator()
         m.addAction(self.act_save)
         m.addAction(self.act_shot)
@@ -949,13 +1001,52 @@ class MainWindow(QMainWindow):
 
     def open_map_menu(self, btn):
         m = ui.menu(self)
-        for path, name, _d, size in self.map_list():
-            m.addAction(f"{name}　（{size / 1e6:.0f} MB）").triggered.connect(lambda _=False, p=path: self.open_file(p))
+        self.fill_map_menu(m)
         if m.actions():
             m.addSeparator()
         m.addAction(self.act_open)
+        m.addAction(self.act_library)
         m.exec(btn.mapToGlobal(QPoint(0, btn.height() + 6)))
         m.deleteLater()
+
+    def fill_map_menu(self, m):
+        own, other = self.library_list(), self.map_list()
+        if own:
+            m.addSection("自分の地図")
+        for path, name, _d, size in own:
+            m.addAction(f"{name}　（{size / 1e6:.0f} MB）").triggered.connect(lambda _=False, p=path: self.open_file(p))
+        if own and other:
+            m.addSection("サンプル・最近開いた地図")
+        for path, name, _d, size in other:
+            m.addAction(f"{name}　（{size / 1e6:.0f} MB）").triggered.connect(lambda _=False, p=path: self.open_file(p))
+
+    def open_library(self):
+        os.startfile(lib.library_dir())
+
+    def add_to_library(self):
+        """開いている地図を自分の地図フォルダーにコピーする"""
+        if not self.current or self.in_library(self.current.path):
+            return
+        src = self.current.path
+        dst = lib.unique_path(lib.library_dir(), os.path.basename(src))
+        try:
+            import shutil
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                shutil.copy2(src, dst)
+            finally:
+                QApplication.restoreOverrideCursor()
+        except OSError as ex:
+            QMessageBox.warning(self, APP, f"コピーできませんでした。\n{ex}")
+            return
+        self.toast("自分の地図に入れました", 2500)
+
+    def library_changed(self, *_):
+        d = lib.library_dir(create=False)
+        if os.path.isdir(d) and d not in self.lib_watch.directories():
+            self.lib_watch.addPath(d)
+        if self.welcome.isVisible():
+            self.lib_timer.start()        # 書き込み中は何度も呼ばれるので、落ち着いてから並べ直す
 
     def toggle_full(self):
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
@@ -972,6 +1063,7 @@ class MainWindow(QMainWindow):
     def north_up(self):
         r = self.view.r
         if r and r.map:
+            r.track(None)
             (r.orbit if r.mode == "orbit" else r.walk)["yaw"] = 0.0
 
     def zoom_by(self, delta):
@@ -989,6 +1081,9 @@ class MainWindow(QMainWindow):
         return bool(r and r.map and r.mode == "walk")
 
     def on_escape(self):
+        if self.view.tour:
+            self.end_tour()
+            return
         walk = self.is_walking()
         if self.tut.isVisible():
             self.close_tutorial()
@@ -1035,7 +1130,8 @@ class MainWindow(QMainWindow):
 
     def update_walk_ui(self):
         """歩行中にカーソルが出ているときの案内（クリックで視点操作に戻る）"""
-        show = self.is_walking() and not self.view.captured and self.scrim.isHidden() and not self.view.placing
+        show = (self.is_walking() and not self.view.captured and self.scrim.isHidden()
+                and not self.view.placing and not self.view.overlay.scenic)
         self.walk_hint.setVisible(show)
         if show:
             self.walk_hint.raise_()
@@ -1068,6 +1164,8 @@ class MainWindow(QMainWindow):
         if not self.quiet:
             self.settings.setValue("minimap", "1" if on else "0")
         self._mm_dirty = True
+        if on and self.view.overlay.scenic:
+            self.map_overlays.setChecked(True)
         self.minimap.setVisible(bool(on) and self.current is not None)
         self.refresh_pause()
         self.layout_floating()
@@ -1091,6 +1189,7 @@ class MainWindow(QMainWindow):
         if key not in R.WEATHERS:
             key = "clear"
         self.view.weather = key
+        self.sky.set_weather(key)
         self.seg_weather.select(key)
         self.lbl_weather.setText(WEATHER_NOTE[key])
         if save and not self.quiet:
@@ -1101,6 +1200,7 @@ class MainWindow(QMainWindow):
 
     def on_snow_cover(self, on):
         self.view.snow_cover = bool(on)
+        self.sky.set_snow(on)
         self.snow_box.setVisible(bool(on))
         if not self.quiet:
             self.settings.setValue("snowCover", "1" if on else "0")
@@ -1118,6 +1218,7 @@ class MainWindow(QMainWindow):
         self.lbl_shader.setText(shader_text(k))
         if save and not self.quiet:
             self.settings.setValue("shader", k)
+        self.update_sky_mode()
         self.view.update()
 
     def set_snow_opt(self, key, value, save=True):
@@ -1192,6 +1293,7 @@ class MainWindow(QMainWindow):
         r = self.view.r
         if not r or not r.map:
             return
+        r.track(None)
         if r.mode == "walk":
             r.walk["pos"][0], r.walk["pos"][2] = x, z
         else:
@@ -1245,13 +1347,30 @@ class MainWindow(QMainWindow):
         lst = [path] + [p for p in self.recent() if os.path.normcase(p) != os.path.normcase(path)]
         self.settings.setValue("recent", json.dumps(lst[:8], ensure_ascii=False))
 
+    def in_library(self, path):
+        lib_dir = os.path.normcase(lib.library_dir(create=False)) + os.sep
+        return os.path.normcase(os.path.abspath(path)).startswith(lib_dir)
+
+    def library_list(self):
+        """自分の地図（TM3D 地図作成と共通の地図フォルダー）"""
+        out = []
+        for p in lib.list_maps():
+            try:
+                meta = ui.peek_meta(p)
+                out.append((p, meta.get("name") or os.path.basename(p),
+                             meta.get("description") or os.path.basename(p), os.path.getsize(p)))
+            except OSError:
+                pass
+        return out
+
     def map_list(self):
+        """サンプルと最近開いた地図（自分の地図フォルダーにあるものは除く）"""
         mdir = os.path.join(app_root(), "maps")
         paths = [os.path.join(mdir, f) for f in sorted(os.listdir(mdir)) if f.endswith(".tm3d")] if os.path.isdir(mdir) else []
         seen, out = set(), []
         for p in paths + self.recent():
             k = os.path.normcase(os.path.abspath(p))
-            if k in seen or not os.path.isfile(p):
+            if k in seen or not os.path.isfile(p) or self.in_library(p):
                 continue
             seen.add(k)
             meta = ui.peek_meta(p)
@@ -1348,6 +1467,9 @@ class MainWindow(QMainWindow):
         self.side_title = QLabel("")
         self.side_title.setObjectName("h1")
         head.addWidget(self.side_title, 1)
+        self.map_overlays = ui.IconButton("hide", "地名とミニマップを表示する", 30,True)
+        self.map_overlays.toggled.connect(self.update_scenic)
+        head.addWidget(self.map_overlays)
         b = ui.IconButton("left", "パネルを閉じる", 30)
         b.clicked.connect(lambda: self.show_page(None))
         head.addWidget(b)
@@ -1356,6 +1478,7 @@ class MainWindow(QMainWindow):
         col.addWidget(self.stack, 1)
         self.page_idx = {}
         for key, build in (("layers", self.page_layers), ("pins", self.page_pins), ("display", self.page_display),
+                           ("sky", self.page_sky),
                            ("about", self.page_about)):
             w = QWidget()
             lay = QVBoxLayout(w)
@@ -1371,17 +1494,35 @@ class MainWindow(QMainWindow):
         self.side = side
 
     def show_page(self, key, save=True):
-        if key not in self.page_idx:
+        if key not in self.page_idx or (key == "sky" and not (self.current and getattr(self.current, "sky", self.current.sapporo))):
             key = None
+        if key != "sky":
+            self.sky.play.setChecked(False)
+        if save:
+            self.pending_sky_page = False
         self.page = key
         for k, b in self.rail_btns.items():
             b.setChecked(k == key)
         self.side.setVisible(key is not None)
+        self.update_scenic()
         if key:
             self.stack.setCurrentIndex(self.page_idx[key])
             self.side_title.setText({k: t for k, _g, t in PAGES}[key])
         if save and not self.quiet:
             self.settings.setValue("page", key or "")
+
+    def update_scenic(self):
+        """空と光を見ている間は、地名とミニマップだけを一時的に隠せる。"""
+        available = self.page == "sky" and self.sky_mode
+        visible = self.map_overlays.isChecked()
+        self.map_overlays.setVisible(available)
+        self.map_overlays.set_glyph("view" if visible else "hide")
+        self.map_overlays.setToolTip("地名とミニマップを隠す" if visible else "地名とミニマップを表示する")
+        self.view.overlay.scenic = available and not visible
+        self.view.overlay.update()
+        self.minimap.setVisible(bool(self.current and self.chk_mini.isChecked() and not self.view.overlay.scenic))
+        self.update_walk_ui()
+        self.layout_floating()
 
     def page_layers(self, lay):
         lay.addWidget(ui.caption("表示するもの"))
@@ -1442,7 +1583,8 @@ class MainWindow(QMainWindow):
         self.chk_night = ui.SwitchRow("夜モード", "街灯・窓・看板に明かりが灯ります（N キー）")
         self.chk_night.toggled.connect(self.on_night)
         lay.addWidget(self.chk_night)
-        lay.addWidget(ui.sub("昼の時刻は、地図の下にあるスライダーで変えられます。"))
+        self.time_note = ui.sub("昼の時刻は、地図の下にあるスライダーで変えられます。")
+        lay.addWidget(self.time_note)
         lay.addWidget(ui.caption("天気"))
         wk = str(self.settings.value("weather", "clear"))
         if wk not in R.WEATHERS:
@@ -1597,6 +1739,26 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.seg_theme, 0, Qt.AlignLeft)
         lay.addStretch(1)
 
+    def page_sky(self, lay):
+        self.sky = SkyPanel(WEATHER_NAMES)
+        self.sky.timeChanged.connect(self.set_sky_time)
+        self.sky.lookChanged.connect(self.set_sky_look)
+        self.sky.lensChanged.connect(self.set_lens)
+        self.sky.trackChanged.connect(self.track_sky)
+        self.sky.weatherChanged.connect(self.set_weather)
+        self.sky.snowChanged.connect(self.chk_snow.setChecked)
+        self.sky.set_snow(self.chk_snow.isChecked())
+        self.sky.resetWeather.connect(lambda:self.scene_weather("clear",False))
+        self.sky.enableRequested.connect(lambda:self.set_shader(3))
+        self.sky.sceneRequested.connect(self.open_scene)
+        self.sky.tourRequested.connect(self.start_tour)
+        self.sky.photoRequested.connect(self.save_scenery)
+        self.sky.freeze.toggled.connect(self.freeze_motion)
+        self.sky.frame_offset.valueChanged.connect(self.seek_motion)
+        self.sky.set_weather(self.view.weather)
+        lay.addWidget(self.sky)
+        lay.addStretch(1)
+
     def page_about(self, lay):
         self.ab = QLabel("地図が開かれていません")
         self.ab.setObjectName("sub")
@@ -1634,9 +1796,13 @@ class MainWindow(QMainWindow):
         h = QHBoxLayout(self.pill)
         h.setContentsMargins(14, 5, 6, 5)
         h.setSpacing(10)
-        sun = QLabel(ui.g("sun"))
-        sun.setObjectName("glyph")
-        h.addWidget(sun)
+        self.day_icon = QLabel(ui.g("sun"))
+        self.day_icon.setObjectName("glyph")
+        h.addWidget(self.day_icon)
+        self.sky_button = ui.IconButton("sun","空と光を開く（日時・雲・星・おすすめの景色）",32)
+        self.sky_button.clicked.connect(lambda:self.show_page(None if self.page == "sky" else "sky"))
+        self.sky_button.hide()
+        h.addWidget(self.sky_button)
         self.sl_time = QSlider(Qt.Horizontal)
         self.sl_time.setRange(20, 76)    # 5:00〜19:00（15 分刻み）
         self.sl_time.setValue(56)
@@ -1808,9 +1974,16 @@ class MainWindow(QMainWindow):
         col.addWidget(t)
         col.addWidget(ui.sub("独自形式 .tm3d の 3D 地図を開いて、街を上から眺めたり、地上を歩いたりできます。"))
         col.addSpacing(12)
-        self.welcome_list = QVBoxLayout()
+        lw = QWidget()
+        self.welcome_list = QVBoxLayout(lw)
+        self.welcome_list.setContentsMargins(0, 0, 6, 0)
         self.welcome_list.setSpacing(10)
-        col.addLayout(self.welcome_list)
+        self.welcome_scroll = QScrollArea()
+        self.welcome_scroll.setWidget(lw)
+        self.welcome_scroll.setWidgetResizable(True)
+        self.welcome_scroll.setFrameShape(QFrame.NoFrame)
+        self.welcome_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        col.addWidget(self.welcome_scroll)
         col.addSpacing(8)
         rowl = QHBoxLayout()
         b = QPushButton(" ファイルを開く…")
@@ -1819,14 +1992,28 @@ class MainWindow(QMainWindow):
         ui.set_icon(b, "folder", "on_accent")
         b.clicked.connect(self.open_dialog)
         rowl.addWidget(b)
+        b2 = QPushButton(" 地図フォルダー")
+        b2.setCursor(Qt.PointingHandCursor)
+        b2.setToolTip(f"自分の地図のフォルダーを開く\n{lib.library_dir(create=False)}")
+        ui.set_icon(b2, "folder", "text")
+        b2.clicked.connect(self.open_library)
+        rowl.addWidget(b2)
         rowl.addSpacing(8)
         rowl.addWidget(ui.sub("または .tm3d ファイルをこの画面にドラッグ＆ドロップ", wrap=False))
         rowl.addStretch(1)
         col.addLayout(rowl)
         col.addSpacing(6)
         # 別に配っている地図（札幌など）の開き方
-        col.addWidget(ui.sub("別のファイルで配っている地図（札幌など）は、.tm3d をダブルクリックするか「ファイルを開く」で開けます。"
-                             "一度開いた地図は、次からここに並びます。"))
+        col.addWidget(ui.sub("TM3D 地図作成で作った地図や、地図フォルダー（ドキュメントの「TM3D 地図」）に入れた .tm3d は"
+                             "「自分の地図」に並びます。ほかの場所の地図も一度開けば、次からここに並びます。"))
+        # 自分の地図フォルダーを見張って、地図ができたら並べ直す
+        self.lib_timer = QTimer(self)
+        self.lib_timer.setSingleShot(True)
+        self.lib_timer.setInterval(800)
+        self.lib_timer.timeout.connect(self.refresh_welcome)
+        self.lib_watch = QFileSystemWatcher(self)
+        self.lib_watch.directoryChanged.connect(self.library_changed)
+        self.library_changed()
         hb = QHBoxLayout()
         hb.addStretch(1)
         hb.addWidget(box, 20)
@@ -2001,17 +2188,37 @@ class MainWindow(QMainWindow):
             it = self.welcome_list.takeAt(0)
             if it.widget():
                 it.widget().deleteLater()
-        for path, name, desc, size in self.map_list():
-            c = ui.MapCard(name, desc, f"{size / 1e6:.0f} MB")
-            c.clicked.connect(lambda _=False, p=path: self.open_file(p))
-            self.welcome_list.addWidget(c)
-        if not self.welcome_list.count():
+        def cap(text):
+            lbl = QLabel(text)
+            lbl.setObjectName("cap")
+            self.welcome_list.addWidget(lbl)
+
+        def cards(items, glyph):
+            for path, name, desc, size in items:
+                c = ui.MapCard(name, desc, f"{size / 1e6:.0f} MB", glyph)
+                c.setToolTip(path)
+                c.clicked.connect(lambda _=False, p=path: self.open_file(p))
+                self.welcome_list.addWidget(c)
+        own, other = self.library_list(), self.map_list()
+        cap("自分の地図")
+        if own:
+            cards(own, "pin")
+        else:
+            self.welcome_list.addWidget(ui.sub("まだありません。TM3D 地図作成で地図を作るか、.tm3d を地図フォルダーに入れると、ここに並びます。"))
+        cap("サンプル・最近開いた地図")
+        if other:
+            cards(other, "city")
+        else:
             self.welcome_list.addWidget(ui.sub("サンプルの地図が見つかりません。「ファイルを開く」から .tm3d ファイルを選んでください。"))
+        # 並べた分の高さ（多いときは 4 枚半ほどで止めて、スクロールにする）
+        h = sum(98 if isinstance(self.welcome_list.itemAt(i).widget(), ui.MapCard) else 40
+                for i in range(self.welcome_list.count()))
+        self.welcome_scroll.setFixedHeight(int(min(h, 98 * 4.6 + 40)))
 
     def set_map_ui(self, loaded):
         for w in (self.pill, self.nav, self.lbl_coord, self.lbl_attr):
             w.setVisible(loaded)
-        self.minimap.setVisible(loaded and self.chk_mini.isChecked())
+        self.minimap.setVisible(loaded and self.chk_mini.isChecked() and not self.view.overlay.scenic)
         self.seg_mode.setEnabled(loaded)
         self.search.setEnabled(loaded)
         show = not loaded and self.thread is None
@@ -2035,6 +2242,9 @@ class MainWindow(QMainWindow):
 
     def layout_floating(self):
         v = self.view
+        if v.tour is not None:
+            self.tour_controls.setGeometry(v.rect())
+            return
         W, H, m = v.width(), v.height(), 12
         self.welcome.setGeometry(0, 0, W, H)
         ps = self.pill.sizeHint()
@@ -2094,7 +2304,7 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- ファイル
     def open_dialog(self):
-        start = os.path.dirname(self.current.path) if self.current else os.path.join(app_root(), "maps")
+        start = os.path.dirname(self.current.path) if self.current else lib.library_dir()
         p, _ = QFileDialog.getOpenFileName(self, "TM3D 地図を開く", start, "TM3D 3D地図 (*.tm3d);;すべてのファイル (*)")
         if p:
             self.open_file(p)
@@ -2102,6 +2312,8 @@ class MainWindow(QMainWindow):
     def open_file(self, path):
         if self.thread is not None:
             return
+        if self.view.tour is not None:
+            self.end_tour()
         if self.view.gl_error:
             if self.quiet:      # 動作確認（--shot）のときは画面を出さずに終了する
                 print(self.view.gl_error, file=sys.stderr)
@@ -2111,6 +2323,7 @@ class MainWindow(QMainWindow):
             return
         self.set_placing(False)
         self.help.hide()
+        self.sky.play.setChecked(False)
         self.view.overlay.message = f"{os.path.basename(path)} を読み込み中…"
         self.thread = QThread()
         self.welcome.hide()
@@ -2162,6 +2375,7 @@ class MainWindow(QMainWindow):
                 self.set_map_ui(self.current is not None)
                 self.load_error(msg)
             return
+        self.sky.freeze.setChecked(False)
         self.current = P
         meta = P.meta
         name = meta.get("name") or P.name
@@ -2206,7 +2420,9 @@ class MainWindow(QMainWindow):
         r.night, r.shadows_on, r.windows_on = self.chk_night.isChecked(), self.chk_shadow.isChecked(), self.chk_win.isChecked()
         r.collide_on, r.sway = self.chk_collide.isChecked(), 1.0 if self.chk_sway.isChecked() else 0.0
         r.pins_visible = self.chk_pins.isChecked()
-        r.hour = self.sl_time.value() / 4
+        self.update_sky_mode()
+        if not self.sky_mode:
+            r.hour = self.sl_time.value()/4
         # 検索
         self.poi_index = {}
         for i, p in sorted(enumerate(P.pois), key=lambda x: x[1].get("kind") == "building"):
@@ -2220,6 +2436,12 @@ class MainWindow(QMainWindow):
         self.load_pins()
         self.sync_mode()
         self.set_map_ui(True)
+        if self.pending_sky_page and P.sky:
+            self.show_page("sky",save=False)
+        self.pending_sky_page = False
+        if self.start_options:
+            self.apply_start_sky(self.start_options)
+            self.start_options = {}
         self.view.setFocus()
 
     def add_layer_row(self, key, text, count):
@@ -2240,7 +2462,8 @@ class MainWindow(QMainWindow):
             self._mm_dirty = True
 
     def on_bldg(self, on):
-        self.settings.setValue("bldgLabels", "1" if on else "0")
+        if not self.quiet:
+            self.settings.setValue("bldgLabels", "1" if on else "0")
         self.set_layer("bldgLabels", on)
 
     def on_pins_visible(self, on):
@@ -2249,7 +2472,254 @@ class MainWindow(QMainWindow):
             self.view.overlay.update()
             self.sync_minimap_pins()
 
+    def update_sky_mode(self):
+        """「空と光」のある地図のリアル以上は 0〜23 時。以前のスライダーの状態は分けておく。"""
+        r = self.view.r
+        available = bool(self.current and getattr(self.current, "sky", self.current.sapporo))
+        sapporo = bool(self.current and self.current.sapporo)
+        self.sky.set_scenes(sapporo, sapporo and bool(self.current.meta.get("sapporo_streets")))
+        active = available and self.view.shader >= 3
+        self.rail_btns["sky"].setVisible(available)
+        self.sky_button.setVisible(available)
+        self.day_icon.setVisible(not available)
+        self.sky.set_active(active)
+        if not available and self.page == "sky":
+            self.show_page("layers",save=False)
+        if active:
+            if not self.sky_mode:
+                self.standard_time = self.sl_time.value(),self.chk_night.isChecked()
+            self.sky_mode = True
+            with QSignalBlocker(self.sl_time):
+                self.sl_time.setRange(0,1439)
+                self.sl_time.setPageStep(60)
+            self.sl_time.setEnabled(True)
+            self.sl_time.setToolTip("日本時間（1 分刻み）。太陽のボタンで空と光を調整します。")
+            self.time_note.setText("下のスライダーで深夜から日中まで調整できます。日付や雲、星は「空と光」から。")
+            self.set_sky_time()
+            self.set_sky_look()
+        elif self.sky_mode:
+            self.sky_mode = False
+            self.sky.lens.select("1",True)
+            quarters,night = self.standard_time
+            with QSignalBlocker(self.sl_time):
+                self.sl_time.setRange(20,76)
+                self.sl_time.setPageStep(10)
+                self.sl_time.setValue(quarters)
+            self.sl_time.setToolTip("昼の時刻（太陽の向きと影が変わります）")
+            self.time_note.setText("昼の時刻は、地図の下にあるスライダーで変えられます。")
+            self.chk_night.setChecked(night)
+            self.on_night(night)
+            self.on_time(quarters)
+            if r:
+                r.night_t = float(night)
+        self.update_scenic()
+
+    def set_sky_time(self, animate=False):
+        if not self.sky_mode or not self.view.r:
+            return
+        r = self.view.r
+        r.set_sky(self.sky.day,self.sky.hour,animate)
+        with QSignalBlocker(self.sl_time), QSignalBlocker(self.chk_night), QSignalBlocker(self.btn_night):
+            self.sl_time.setValue(self.sky.minute)
+            self.chk_night.setChecked(r.night)
+            self.btn_night.setChecked(r.night)
+        self.update_time_label()
+        self.refresh_pause()
+        self.view.update()
+
+    def set_lens(self, key):
+        if self.view.r:
+            self.view.r.lens = int(key)
+            self.view.update()
+
+    def track_sky(self, key):
+        r = self.view.r
+        if self.sky_mode and r:
+            r.track(key)
+            self.sky.set_tracking(r.tracking)
+            self.view.update()
+
+    def set_sky_look(self):
+        r = self.view.r
+        if self.sky_mode and r:
+            r.cloudiness = self.sky.clouds.value()/100.
+            r.star_intensity = self.sky.stars.value()/100.
+            r.trails = self.sky.trails
+            r.sky_effect = self.sky.effect
+            r.wave_scale = self.sky.waves.value()/100.
+            r.star_guide_enabled = self.sky.guide.isChecked()
+            r.clock_follows_sky = self.sky.clock.isChecked()
+            r.natural_disks = self.sky.natural.isChecked()
+            r.flare_on = self.sky.flare.isChecked()
+            self.view.update()
+
+    def scene_weather(self, key, snow):
+        """おすすめの景色は、利用者が保存した天気と積雪の設定を上書きしない。"""
+        self.set_weather(key,save=False,auto_snow=False)
+        with QSignalBlocker(self.chk_snow):
+            self.chk_snow.setChecked(snow)
+        self.snow_box.setVisible(snow)
+        self.sky.set_snow(snow)
+        self.view.snow_cover = snow
+        r = self.view.r
+        if r:
+            r.weather, r.snow_cover = key,snow
+            r.snap_weather()
+
+    def start_tour(self):
+        """地図のまま再生。操作ボタンを隠し、通常の設定を保存し直さない。"""
+        v = self.view
+        if not self.sky_mode or v.tour or not v.r or not v.r.map or self.thread is not None:
+            return
+        self.sky.play.setChecked(False)
+        v.capture(False)
+        self.set_placing(False)
+        self.show_pause(False)
+        self.toast("")
+        self.help.hide()
+        v.drag = None
+        v.tour = Tour(v.r)
+        widgets = (self.topbar,self.rail,self.side,self.nav,self.pill,self.minimap,self.walk_hint,
+                   self.lbl_coord,self.lbl_attr,self.info,v.overlay)
+        self.tour_visible = [w for w in widgets if not w.isHidden()]
+        self.tour_actions = [action for action in self.actions() if action!=self.act_full and action.isEnabled()]
+        for action in self.tour_actions:
+            action.setEnabled(False)
+        for w in self.tour_visible:
+            w.hide()
+        self.tour_controls.begin()
+        v.update()
+
+    def end_tour(self, open_here=False):
+        v = self.view
+        if v.tour is None:
+            return
+        held = v.tour.paused
+        scene = v.tour.viewpoint() if open_here else None
+        self.tour_controls.end()
+        v.tour.close()
+        v.tour = None
+        for action in self.tour_actions:
+            action.setEnabled(True)
+        for w in self.tour_visible:
+            w.show()
+        self.tour_visible.clear()
+        self.tour_actions.clear()
+        self.update_scenic()
+        self._mm_dirty = True
+        if scene:
+            self.show_landscape(scene,held=held,from_tour=True)
+        v.setFocus()
+        v.update()
+
+    def open_scene(self, key):
+        scene = sapporo_scenes.BY_KEY.get(key)
+        if not scene or not self.current or not self.current.sapporo:
+            return
+        if key in sapporo_scenes.STREET_KEYS and not self.sky.has_streets:
+            return
+        self.show_landscape(scene)
+        if scene.follow and self.page=="sky" and isinstance(self.stack.currentWidget(),QScrollArea):
+            self.stack.currentWidget().verticalScrollBar().setValue(0)
+
+    def freeze_motion(self, held):
+        v = self.view
+        if not v.r:
+            return
+        if held:
+            self.still_origin = v.still = v.r.tick
+        elif v.still is not None:
+            v.r.t0 = time.time()-v.still
+            v.still = None
+        v.update()
+
+    def seek_motion(self, frames):
+        if self.view.still is not None:
+            self.view.still = max(.0,self.still_origin+frames/60.)
+            self.view.update()
+
+    def show_landscape(self, scene, *, held=False, from_tour=False):
+        self.sky.freeze.setChecked(False)
+        if not self.sky_mode:
+            self.set_shader(3,save=False)
+        self.view.capture(False)
+        self.set_placing(False)
+        self.show_pause(False)
+        self.info.hide()
+        self.view.r.keys.clear()
+        self.view.drag = None
+        scene.position(self.view.r)
+        self.sky.highlight(scene.key)
+        self.sky.set_look(scene.clouds,scene.stars,scene.waves,scene.trails,scene.effect)
+        self.scene_weather(scene.weather,scene.snow)
+        self.sky.set_time(scene.day,scene.minute)
+        if scene.follow:
+            self.track_sky(scene.follow)
+        # 流星群では表示が落ち着いた直後に、案内の画像の流星が見えるようにする。
+        lead = .0 if held or from_tour or scene.effect not in ("perseid","geminid") else 1.25
+        self.view.r.tick = scene.preview_time-lead
+        self.view.r.t0 = time.time()-self.view.r.tick
+        self.sky.freeze.setChecked(held)
+        self.sync_mode()
+        self.view.overlay.update()
+        self._mm_dirty = True
+        self.view.setFocus()
+
+    def apply_start_sky(self, opts):
+        """地図が確定してから、起動時に指定された景色と空の条件を反映する。"""
+        if "scene" in opts and self.current.sapporo:
+            self.open_scene(opts["scene"])
+            if self.sky.has_streets and opts["scene"] in sapporo_scenes.STREET_KEYS:
+                self.sky.filter_gallery("city")
+            if "weather" in opts or "snow" in opts:
+                key = opts.get("weather",self.view.weather)
+                snow = (opts["snow"] != "off" if "snow" in opts else
+                        key == "snow" if key != "clear" else self.view.snow_cover)
+                self.scene_weather(key,snow)
+        if self.sky_mode:
+            sky = self.sky
+            day = datetime.strptime(opts["date"],"%Y-%m-%d").date() if "date" in opts else sky.day
+            minute = sky.minute
+            if "hour" in opts:
+                minute = sapporo_scenes.parse_minutes(opts["hour"])
+            if "night-hour" in opts:
+                minute = sapporo_scenes.parse_minutes(opts["night-hour"])
+            elif "night" in opts:
+                minute = sky.memory[1]
+            sky.set_look(opts.get("clouds",sky.clouds.value()),opts.get("stars",sky.stars.value()),
+                         opts.get("waves",sky.waves.value()),opts.get("trails",sky.trails),
+                         opts.get("effect",sky.effect))
+            if "effect" in opts:
+                self.view.r.snap_weather()
+            if "guide" in opts:
+                sky.guide.setChecked(opts["guide"] != "off")
+            if "disks" in opts:
+                sky.natural.setChecked(opts["disks"] == "natural")
+            if "flare" in opts:
+                sky.flare.setChecked(opts["flare"] != "off")
+            if "lens" in opts and opts["lens"] in sky.lens.btns:
+                sky.lens.select(opts["lens"], True)
+            sky.set_time(day,minute)
+            if "track" in opts:
+                self.track_sky(opts["track"])
+            if "still" in opts:
+                scene = sapporo_scenes.BY_KEY.get(opts.get("scene"))
+                value = opts["still"]
+                self.view.r.tick = (scene.preview_time if scene else 13.5) if value=="on" else max(.0,float(value))
+                sky.freeze.setChecked(True)
+        else:
+            if "hour" in opts:
+                self.sl_time.setValue(round(sapporo_scenes.parse_minutes(opts["hour"])/15))
+            if "night" in opts:
+                self.chk_night.setChecked(True)
+                self.view.r.night_t = 1.
+        if "page" in opts:
+            self.show_page(opts["page"],save=False)
+
     def on_night(self, on):
+        if self.sky_mode:
+            self.sky.set_night(on)
+            return
         if self.view.r:
             self.view.r.night = on
         if self.btn_night.isChecked() != on:
@@ -2258,12 +2728,18 @@ class MainWindow(QMainWindow):
         self.update_time_label()
 
     def on_time(self, v):
+        if self.sky_mode:
+            self.sky.set_time(self.sky.day,v)
+            return
         if self.view.r:
             self.view.r.hour = v / 4
             self.view.r.shadow_dirty = True
         self.update_time_label()
 
     def update_time_label(self):
+        if self.sky_mode:
+            self.lbl_time.setText(self.sky.time.time().toString("HH:mm"))
+            return
         h = self.sl_time.value() / 4
         self.lbl_time.setText("夜" if self.chk_night.isChecked() else f"{int(h)}:{round((h % 1) * 60):02d}")
 
@@ -2282,6 +2758,7 @@ class MainWindow(QMainWindow):
 
     def sync_mode(self):
         self.seg_mode.select(self.view.r.mode if self.view.r else "orbit")
+        self.sky.lens.select(str(self.view.r.lens if self.view.r else 1))
         if not self.is_walking():
             self.view.capture(False)
             self.show_pause(False)
@@ -2305,9 +2782,13 @@ class MainWindow(QMainWindow):
         self.view.setFocus()
 
     def update_status(self):
+        if self.view.tour is not None:
+            self.tour_controls.sync()
+            return
         r = self.view.r
         if not r or not r.map:
             return
+        self.sky.set_tracking(r.tracking)
         orbit = r.mode == "orbit"
         t = r.orbit["target"] if orbit else r.walk["pos"]
         lat, lon = r.enu_to_latlon(t[0], -t[2])
@@ -2461,6 +2942,49 @@ class MainWindow(QMainWindow):
         except OSError as e:
             QMessageBox.critical(self, APP, f"保存に失敗しました:\n{e}")
 
+    def capture_scenery(self, w, h):
+        """通常の保存と別に、現在のアニメーションと同じ瞬間を高解像度で撮影する。"""
+        view = self.view
+        view.makeCurrent()
+        try:
+            destination = view.ctx.detect_framebuffer(view.defaultFramebufferObject())
+            destination.use()
+            try:
+                tick = view.r.tick if view.still is None else view.still
+                duration = self.sky.shutter.checkedAction().data()
+                with photograph.Capture(view.r,(w,h)) as camera:
+                    data = camera.expose(tick,duration,fine=self.sky.fine_still.isChecked())
+                return QImage(data,w,h,3*w,QImage.Format_RGB888).copy()
+            finally:
+                destination.use()
+        finally:
+            view.doneCurrent()
+            view.update()
+
+    def save_scenery(self, w, h):
+        if not self.current or not self.sky_mode or not self.view.r or self.view.r.map is None:
+            return
+        # ダイアログの操作中に流星や水の形が変わらないよう、先に撮影しておく。
+        stamp = f"{self.sky.day:%Y%m%d}-{self.sky.minute//60:02d}{self.sky.minute%60:02d}"
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            image = self.capture_scenery(w,h)
+        except Exception as exc:  # noqa: BLE001
+            self.toast(f"撮影できませんでした　{exc}",6500)
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        place = "札幌" if self.current and self.current.sapporo else os.path.splitext(self.current.name if self.current else "景色")[0]
+        name = os.path.expanduser(f"~/Pictures/{place}-{stamp}-{w}x{h}.png")
+        path, _ = QFileDialog.getSaveFileName(self,"景色を保存",name,"PNG 画像 (*.png)")
+        if not path:
+            return
+        output = QSaveFile(path)
+        if (not output.open(QIODevice.WriteOnly) or not image.save(output,"PNG") or not output.commit()):
+            QMessageBox.critical(self,APP,f"撮影した画像を保存できませんでした。\n{output.errorString()}")
+            return
+        self.toast(f"景色を保存しました　{os.path.basename(path)}",4000)
+
     def save_image(self):
         if not self.current:
             return
@@ -2498,7 +3022,11 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
     # 動作確認用: --shot=出力.png [--night] [--orbit=x,y,z,yaw,pitch,dist] [--walk=x,z,yaw,pitch]
-    #             [--theme=light] [--page=layers|pins|display|about|none] [--info] [--helpcard] [--tutorial=1〜] [--bench]
+    #             [--theme=light] [--page=layers|pins|sky|display|about|none] [--info] [--helpcard] [--tutorial=1〜] [--bench]
+    # 札幌:       [--scene=sunset] [--date=2026-09-24] [--hour=17:05] [--night-hour=22] [--clouds=38]
+    #             [--stars=100] [--waves=100] [--guide=on|off] [--lens=1|2|5|12] [--trails=0|15|60|120]
+    #             [--effect=none|rainbow|halo|perseid|geminid]
+    #             [--track=sun|moon|jupiter|s0|g3] [--disks=natural|large] [--flare=on|off]
     #             [--menu]（歩行中のメニュー） [--mini=on|off|north|head]（ミニマップ） [--quality=0〜4]
     #             [--draw=メートル]（描画距離。0 = 無制限） [--weather=clear|rain|snow]（天気） [--snow=on|off]（積雪）
     #             [--shader=1〜5]（シェーダー: 簡易・基本・標準・リアル・写実）
@@ -2507,8 +3035,10 @@ def main():
     ui.init(app)
     ui.apply(app, opts.get("theme") or str(QSettings("TM3D", APP).value("theme", "dark")))
     w = MainWindow()
+    w.start_options = opts
     w.quiet = "shot" in opts
     if w.quiet:
+        w.setAttribute(Qt.WA_DontShowOnScreen,True)
         w.view.no_grab = True                # 画面の撮影中は、実際のカーソルには触らない
         w.set_quality(R.QUALITY_DEFAULT, False)          # 保存してある設定に左右されないように
         w.set_draw(R.DRAW_DEFAULT, False)
@@ -2528,8 +3058,6 @@ def main():
     if "shader" in opts:                     # --shader=1〜5（または simple・basic・standard・real・photo）
         keys = [x["key"] for x in R.SHADERS]
         w.set_shader(keys.index(opts["shader"]) if opts["shader"] in keys else int(opts["shader"]) - 1, False)
-    if "hour" in opts:                       # --hour=5〜19（昼の時刻）
-        w.sl_time.setValue(int(round(float(opts["hour"]) * 4)))
     if "snowopt" in opts:                    # --snowopt=amount:2,road:0,banks:off …
         for item in opts["snowopt"].split(","):
             key, _, val = item.partition(":")
@@ -2574,9 +3102,6 @@ def main():
                 QTimer.singleShot(300, shot)
                 return
             r = w.view.r
-            if "night" in opts:
-                w.chk_night.setChecked(True)
-                r.night_t = 1.0
             if "orbit" in opts:
                 x, y, z, yaw, pitch, dist = map(float, opts["orbit"].split(","))
                 r.orbit = {"target": [x, y, z], "yaw": yaw, "pitch": pitch, "dist": dist}
